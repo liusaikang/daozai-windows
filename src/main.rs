@@ -9,7 +9,6 @@ use daozai::messenger::{self,OpenError,TaskbarEvent};
 use daozai::poll_clock::PollClock;
 use std::time::{Duration, Instant};
 
-mod diagnostics;
 mod graphics;
 
 struct Shell {
@@ -24,9 +23,6 @@ struct Shell {
     seek_rx: Option<(&'static str,std::sync::mpsc::Receiver<bool>)>,
     media_control:Option<smtc::ControlWorker>,
     music_volume_rx:Option<(String,std::sync::mpsc::Receiver<bool>)>,
-    _resource_monitor:Option<daozai::resources::Monitor>,
-    resource_at:PollClock,
-    guard_notified:bool,
     media_enabled: smtc::Poller,
     /// 刚点过播放控制或音量时，短时间内按最快频率采样，让按钮状态及时回显。
     media_fast_until: Option<Instant>,
@@ -72,11 +68,7 @@ struct Shell {
     tray: Option<daozai::tray::Tray>,
     #[cfg(windows)]
     autostart: bool,
-    /// v0.5.4：蓝牙音频设备（后台线程推送）与音量回声的静默窗口。
-    #[cfg(windows)]
-    bt_rx: Option<daozai::bt::Service>,
-    bt: Vec<daozai::bt::Device>,
-    bt_ready: bool,
+    /// 音量回声的静默窗口。
     volume_quiet: PollClock,
     /// v0.5.5：邮件收信服务（工作线程），以及上次同步给它的账号/开关快照。
     /// 邮箱模块开启时才存在；关闭后收信与整理线程随之退出。
@@ -112,11 +104,8 @@ impl Shell {
     fn confirm_messenger_open(&mut self,unread:app::Unread)->bool{
         let foreground=self.messengers.foreground(&[unread.source]);
         if !self.app.confirm_messenger_open(unread,foreground){
-            let seen=foreground.map(|(source,pid)|format!("{} 账号 {pid}",source.name())).unwrap_or_else(messenger::windows::describe_foreground);
-            messenger::windows::trace(format!("唤起 {} 账号 {}：未到前台（前台是 {seen}）",unread.source.name(),unread.pid));
             return false;
         }
-        messenger::windows::trace(format!("唤起 {} 账号 {}：已在前台",unread.source.name(),unread.pid));
         self.messengers.viewed_client(unread.source,unread.pid);
         true
     }
@@ -124,7 +113,6 @@ impl Shell {
     #[cfg(windows)]
     fn clear_exited_messengers(&mut self,ctx:&egui::Context){
         for unread in self.messengers.exited(&self.app.pending_messengers){
-            messenger::windows::trace(format!("清除已退出的{}提醒 账号 {}",unread.source.name(),unread.pid));
             if self.tray_opening.as_ref().is_some_and(|(target,_)|*target==unread) || self.opening_messenger.is_some_and(|(target,_)|target==unread){
                 self.app.messenger_unavailable(format!("{} 账号已退出",unread.source.name()));
             }
@@ -135,16 +123,12 @@ impl Shell {
     }
 
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        diagnostics::graphics(cc);
         let running_compat=cc.wgpu_render_state.is_some();
-        diagnostics::startup("加载本地配置");
         let mut app = App::new(&cc.egui_ctx, Options::default());
         app.render_compat_running=running_compat;
         #[cfg(feature="record")] let quota_demo=std::env::var("DAOZAI_QUOTA_DEMO").is_ok();
         #[cfg(not(feature="record"))] let quota_demo=false;
-        diagnostics::startup("初始化额度配置");
         if !quota_demo{app.quota_initialize();app.migrate_merged_switches();}
-        diagnostics::startup("启动剪贴板记录");
         if std::env::args().any(|arg|arg=="--settings"){app.open_settings();}
         if std::env::args().any(|arg|arg=="--calendar"){app.open_calendar(None);}
         #[cfg(feature="record")]
@@ -153,7 +137,6 @@ impl Shell {
         if std::env::var("DAOZAI_CAL_DEMO").is_ok(){app.calendar_demo();}
         #[cfg(feature="record")]
         if let Ok(mode)=std::env::var("DAOZAI_QUOTA_DEMO"){app.quota_demo(&mode);}
-        diagnostics::startup("初始化媒体和托盘");
         let media = smtc::shared();
         let media_enabled=smtc::spawn_poller(media.clone(),cc.egui_ctx.clone());
         media_enabled.store(app.settings.visible_pages[0],std::sync::atomic::Ordering::Relaxed);
@@ -164,12 +147,10 @@ impl Shell {
             pet: app.settings.pet,
             minimal: app.settings.minimal,
             autostart,
-        });
-        diagnostics::startup("初始化通知监听");
+        }, cc.egui_ctx.clone());
         #[cfg(windows)]
         let incoming=if app.settings.read_notifications {match daozai::system::connect_with_settings(cc.egui_ctx.clone(),&app.settings){Ok(rx)=>Some(rx),Err(e)=>{app.listener_status=format!("Windows 无法读取通知：{}",e.code());None}}}else{None};
         // 音频、网络与输入法查询由后台完成，避免首帧等待系统服务。
-        diagnostics::startup("创建后台采样与窗口");
         let initial_input=None;
         #[cfg(windows)] let system_state=daozai::system::Snapshot::default();
         #[cfg(windows)] let system_rx=daozai::system::observe(cc.egui_ctx.clone(),system_state.clone(),initial_input);
@@ -186,9 +167,6 @@ impl Shell {
             seek_rx: None,
             media_control:None,
             music_volume_rx:None,
-            _resource_monitor:daozai::resources::Monitor::start(daozai::model::config_dir().join("diagnostics")),
-            resource_at:PollClock::default(),
-            guard_notified:false,
             media_enabled,
             media_fast_until: None,
             placed: false,
@@ -220,9 +198,6 @@ impl Shell {
             #[cfg(windows)]
             autostart,
             #[cfg(windows)]
-            bt_rx: None,
-            bt: Vec::new(),
-            bt_ready: false,
             volume_quiet: PollClock::default(),
             mail: None,
             mail_sig: None,
@@ -241,6 +216,8 @@ impl Shell {
             match e {
                 Event::OpenSettings=>self.app.open_settings(),
                 Event::OpenCalendar=>self.app.open_calendar(None),
+                Event::ScreenshotStatus(message) => self.app.say_below(message),
+                Event::ScreenshotSaved(path) => self.app.add_screenshot(path),
                 Event::TogglePet => {
                     self.app.set_pet(!self.app.settings.pet);
                     self.app.say(if self.app.settings.pet { "吉祥物已打开" } else { "吉祥物已关闭" });
@@ -262,7 +239,10 @@ impl Shell {
             }
         }
         if let Some(t) = &self.tray {
-            t.sync(tray::State { pet: self.app.settings.pet, minimal: self.app.settings.minimal, autostart: self.autostart });
+            t.sync(
+                tray::State { pet: self.app.settings.pet, minimal: self.app.settings.minimal, autostart: self.autostart },
+                &self.app.settings.product_name,
+            );
         }
     }
 
@@ -330,8 +310,6 @@ impl Shell {
             },
             media: self.media.lock().map(|m| m.clone()).unwrap_or_default(),
             volume: self.system_state.volume,
-            bt: self.bt.clone(),
-            bt_ready: self.bt_ready,
             screen,
             backdrop,
             glass_blur,
@@ -353,22 +331,7 @@ impl eframe::App for Shell {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        daozai::resources::FRAMES.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-        let frame_start=Instant::now();
-        if self.resource_at.ready(Duration::from_secs(30)){
-            let (count,bytes)={let textures=ctx.tex_manager();let textures=textures.read();(textures.num_allocated(),textures.allocated().map(|(_,info)|info.bytes_used()).sum())};
-            daozai::resources::TEXTURES.store(count,std::sync::atomic::Ordering::Relaxed);
-            daozai::resources::TEXTURE_BYTES.store(bytes,std::sync::atomic::Ordering::Relaxed);
-            daozai::resources::GALLEYS.store(ctx.fonts(|fonts|fonts.num_galleys_in_cache()),std::sync::atomic::Ordering::Relaxed);
-            self.resource_at=PollClock::now();
-        }
-        let guarded=daozai::resources::GUARD.tripped();
-        if guarded && !self.guard_notified {
-            // 资源保护熔断：停止音乐会话轮询（含封面、网易云日志）与歌词查询，保住用户电脑，重启后恢复。
-            self.guard_notified=true;self.app.opts.fetch_lyrics=false;
-            self.app.alert("岛仔已暂停音乐功能","检测到资源占用异常，已暂停读取音乐信息和歌词。重启岛仔即可恢复；诊断记录在数据目录的 diagnostics 文件夹。",0,false);
-        }
-        self.media_enabled.store(self.app.settings.visible_pages[0] && !guarded,std::sync::atomic::Ordering::Relaxed);
+        self.media_enabled.store(self.app.settings.visible_pages[0], std::sync::atomic::Ordering::Relaxed);
         if self.media_fast_until.is_some_and(|until|Instant::now()>=until){self.media_fast_until=None;}
         self.media_enabled.set_interval(if self.media_fast_until.is_some(){smtc::POLL_FAST}else{self.app.media_poll_interval()});
         // 设置里改了岛体大小：下一帧起主窗口按新倍率栅格化，定位逻辑随像素比变化同步调整画布。
@@ -411,7 +374,6 @@ impl eframe::App for Shell {
             self.placement_key=placement_key;
             let display=daozai::display_layout::selected(&self.app.displays,&self.app.settings.display_id);
             if display.is_some_and(|d|self.native.as_ref().is_some_and(|w|w.place_on_display(self.placement_scale,daozai::display_layout::placement_bounds(d,self.app.settings.avoids_top_bar()),offset,self.app.settings.dock,shift))) {
-                if !self.placed {diagnostics::startup("目标屏幕物理坐标定位完成，已请求显示");}
                 self.placed=true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             } else if self.t0.elapsed()>=Duration::from_secs(2) {
@@ -462,16 +424,6 @@ impl eframe::App for Shell {
             } else {
                 self.backdrop=None;
             }
-            if self.app.settings.bluetooth_notifications {
-                if self.bt_rx.is_none() {self.bt_rx=Some(daozai::bt::spawn());}
-            } else {
-                self.bt_rx=None;
-                self.bt.clear();
-                self.bt_ready=false;
-            }
-            if let Some(service)=&self.bt_rx {
-                while let Ok(found)=service.rx.try_recv(){ self.bt=found; self.bt_ready=true; }
-            }
             let previous_pending=self.app.pending_messengers.clone();
             for event in self.messengers.poll_taskbar(ctx,&self.app.settings){match event{
                 TaskbarEvent::Status(client,status)=>self.app.set_messenger_status(client,status),
@@ -500,11 +452,10 @@ impl eframe::App for Shell {
                 let mut sources:Vec<app::Messenger>=self.app.pending_messengers.iter().map(|u|u.source).collect();sources.dedup();
                 match self.messengers.foreground(&sources){
                     Some((source,pid))=>{
-                        if self.app.pending_messengers.iter().any(|u|u.source==source){messenger::windows::trace(format!("岛上清除 {} 账号 {pid}（前台切换={foreground_changed}）",source.name()));}
                         self.messengers.viewed_client(source,pid);
                         self.app.viewed_client(source,pid);
                     }
-                    None=>if foreground_changed && !sources.is_empty(){messenger::windows::trace(format!("前台切换但不是消息客户端主窗口：{}；岛上未读 {:?}",messenger::windows::describe_foreground(),self.app.pending_messengers.iter().map(|u|(u.source.name(),u.pid)).collect::<Vec<_>>()));},
+                    None=>{},
                 }
             }
             if self.tray_opening.as_ref().is_some_and(|(unread,_)|!self.app.pending_messengers.contains(unread)){
@@ -527,7 +478,6 @@ impl eframe::App for Shell {
                         self.app.messenger_unavailable(error.message(unread.source));
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected)=>{
-                        messenger::windows::trace(format!("唤起 {} 账号 {}：唤起线程异常结束，未返回结果",unread.source.name(),unread.pid));
                         self.tray_opening=None;self.app.messenger_unavailable(format!("{} 暂时无法响应，请重试",unread.source.name()));
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty)=>{}
@@ -665,6 +615,12 @@ impl eframe::App for Shell {
         }
         for cmd in out.cmds {
             match cmd {
+                Cmd::Screenshot => {
+                    #[cfg(windows)]
+                    if !self.tray.as_ref().is_some_and(daozai::tray::Tray::request_screenshot) {
+                        self.app.say_below("无法开始截图，请重启应用后重试");
+                    }
+                }
                 Cmd::Media(t) => {
                     self.media_fast_until=Some(Instant::now()+Duration::from_secs(3));self.media_enabled.set_interval(smtc::POLL_FAST);
                     let source=self.media.lock().map(|media|media.source.clone()).unwrap_or_default();
@@ -691,19 +647,16 @@ impl eframe::App for Shell {
                         self.clear_exited_messengers(ctx);
                         if !self.app.pending_messengers.contains(&unread){
                             if was_pending{
-                                messenger::windows::trace(format!("唤起 {} 账号 {}：未开始，账号进程已退出",unread.source.name(),unread.pid));
                                 self.app.messenger_unavailable(OpenError::Exited.message(unread.source));
                             }
                             continue;
                         }
                         if self.tray_opening.is_some(){
-                            messenger::windows::trace(format!("唤起 {} 账号 {}：未开始，上一次唤起还没结束",unread.source.name(),unread.pid));
                             self.app.messenger_unavailable(OpenError::Busy.message(unread.source));ctx.request_repaint();continue;
                         }
                         match self.messengers.request(unread,&self.app.settings).start(ctx.clone()){
                             Ok(rx)=>self.tray_opening=Some((unread,rx)),
                             Err(error)=>{
-                                messenger::windows::trace(format!("唤起 {} 账号 {}：未开始 {error:?}",unread.source.name(),unread.pid));
                                 if error==OpenError::Unidentified{self.app.reveal_messenger_notice(unread);}
                                 self.app.messenger_unavailable(error.message(unread.source));ctx.request_repaint();
                             }
@@ -712,11 +665,12 @@ impl eframe::App for Shell {
                 }
                 Cmd::RestartApp=>{
                     // 先拉起新进程（它会等本进程退出），再像托盘「退出」一样摘图标后结束。
-                    if diagnostics::spawn_replacement(){
+                    if launch_replacement(){
+                        self.app.stop_transfer_before_exit();
                         self.app.save_window_before_exit();
                         #[cfg(windows)] if let Some(tray)=&self.tray {tray.exit_process();}
                         std::process::exit(0);
-                    }else{self.app.say("无法重新启动岛仔，请从托盘退出后手动打开");}
+                    }else{self.app.say("无法重新启动，请从托盘退出后手动打开");}
                 }
                 Cmd::Open(p) => {if let Err(e)=open_path(&p){self.app.say(e);}},
                 Cmd::OpenUrl(url)=>{
@@ -813,13 +767,6 @@ impl eframe::App for Shell {
             else {out.repaint_after};
         #[cfg(not(windows))] let repaint_after=out.repaint_after;
         schedule_repaint(ctx,repaint_after);
-        // 只记慢帧：卡顿反馈时能直接看出是渲染慢还是输入被吞（页面/展开状态一并记下）。
-        let elapsed=frame_start.elapsed();
-        if elapsed>=Duration::from_millis(60) {
-            let (page,open)=self.app.debug_state();
-            daozai::resources::append_log(&daozai::model::config_dir().join("diagnostics"),"frames",
-                &format!("帧 {:.0} ms｜页面 {}｜展开 {}",elapsed.as_secs_f64()*1000.0,page,open));
-        }
     }
 }
 
@@ -1038,41 +985,72 @@ mod open_path_tests {
     }
 }
 
-fn main() -> std::process::ExitCode {
-    diagnostics::install();
-    // 收集诊断：在单实例检查、创建窗口和初始化显卡之前处理，岛仔启动即崩溃、卡死时也能用。
+fn show_error(title: &str, details: &str) {
+    let message = format!("{title}\n\n{details}");
     #[cfg(windows)]
-    if daozai::diagnostics_tool::requested(std::env::args()) {
-        return match daozai::diagnostics_tool::run(&daozai::model::config_dir()) {
-            Ok(_) => std::process::ExitCode::SUCCESS,
-            Err(error) => {diagnostics::report("诊断收集未完成。", &error); std::process::ExitCode::FAILURE}
-        };
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("alg"), MB_OK | MB_ICONERROR); }
     }
+    #[cfg(not(windows))]
+    eprintln!("{message}");
+}
+
+fn launch_replacement() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(&exe);
+    command.arg("--manual-relaunch-after").arg(std::process::id().to_string());
+    if let Some(directory) = exe.parent() {
+        command.current_dir(directory);
+    }
+    command.spawn().is_ok()
+}
+
+fn wait_for_manual_relaunch() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+        let mut args = std::env::args();
+        if args.any(|arg| arg == "--manual-relaunch-after") {
+            if let Some(pid) = args.next().and_then(|arg| arg.parse().ok()) {
+                unsafe {
+                    if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        WaitForSingleObject(process, 15_000);
+                        let _ = CloseHandle(process);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            diagnostics::report("岛仔启动或运行失败。", &error.to_string());
+            show_error("应用启动或运行失败。", &error.to_string());
             std::process::ExitCode::FAILURE
         }
     }
 }
 
 fn run() -> eframe::Result<()> {
-    // 自动重启或「立即重启」拉起的新进程：先等旧进程退出，再做单实例检查。
-    diagnostics::wait_for_previous_instance();
+    wait_for_manual_relaunch();
     // 单实例（与原版同名互斥体）
     #[cfg(windows)]
     if !daozai::tray::single_instance() {
         if !daozai::tray::activate_existing(std::env::args().any(|arg|arg=="--calendar")) {
-            diagnostics::report("岛仔已在运行，但暂时无法打开窗口。\n请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 daozai.exe 后重试。", "已有实例可能正在启动或已无响应。请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 daozai.exe，再重新启动。");
+            show_error("alg 已在运行，但暂时无法打开窗口。\n请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 alg.exe 后重试。", "已有实例可能正在启动或已无响应。请稍后重试；若仍无法打开，请在任务管理器的“详细信息”中结束 alg.exe，再重新启动。");
         }
         return Ok(());
     }
-    #[cfg(windows)]
-    std::thread::spawn(daozai::record_install_size);
-    diagnostics::startup("初始化图形窗口");
     let viewport = egui::ViewportBuilder::default()
-        .with_title("岛仔").with_icon(daozai::theme::app_icon())
+        .with_title("alg").with_icon(daozai::theme::app_icon())
         .with_inner_size([app::CANVAS_W, app::WIN_H])
         .with_decorations(false)
         .with_transparent(true)
@@ -1082,5 +1060,5 @@ fn run() -> eframe::Result<()> {
         .with_always_on_top()
         .with_visible(false);
     let opts = eframe::NativeOptions { viewport, vsync: !cfg!(windows), ..Default::default() };
-    graphics::run(opts,|opts|eframe::run_native("岛仔", opts, Box::new(|cc| Ok(Box::new(Shell::new(cc))))))
+    graphics::run(opts,|opts|eframe::run_native("alg", opts, Box::new(|cc| Ok(Box::new(Shell::new(cc))))))
 }

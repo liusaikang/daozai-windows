@@ -9,7 +9,6 @@
 //!   `PostMessage(WM_NULL)` + `DestroyMenu`；
 //! - `Exit` 先摘图标再 `ExitProcess`；`TaskbarCreated` 广播时重建图标。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -33,19 +32,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 原版的托盘回调消息。
 pub const WM_TRAY: u32 = WM_APP + 9;
-/// 仅构建并导出当前菜单状态，不弹出菜单（自动化取证用）。
-pub const WM_TRAY_DUMP: u32 = WM_APP + 2;
-/// 在屏幕坐标 (wparam, lparam) 弹出菜单（隐藏桌面取证用）。
-pub const WM_TRAY_MENU: u32 = WM_APP + 3;
-
 const TRAY_UID: u32 = 1;
 const CMD_EXIT: u32 = 1;
 const CMD_START: u32 = 2;
 const CMD_MASCOT: u32 = 3;
-const CMD_ABOUT: u32 = 4;
 const CMD_MINIMAL: u32 = 5;
 const CMD_SETTINGS:u32=6;
 const TIMER_MENU: usize = 12;
+const WM_START_SCREENSHOT: u32 = WM_APP + 6;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Daozai");
@@ -58,34 +52,40 @@ pub struct State {
     pub autostart: bool,
 }
 
-/// 菜单固定中文：启动 / 吉祥物 / 极简 / —— / 设置 / 关于 / 退出。
-fn labels() -> [&'static str; 6] {
-    ["开机启动", "吉祥物", "极简刘海", "关于岛仔", "退出", "设置…"]
+struct SharedState {
+    menu: State,
+    product_name: String,
+}
+
+/// 菜单固定中文：启动 / 吉祥物 / 极简 / —— / 设置 / 退出。
+fn labels() -> [&'static str; 5] {
+    ["开机启动", "吉祥物", "极简刘海", "设置…", "退出"]
 }
 
 struct Ctx {
     tx: Sender<Event>,
-    state: Arc<Mutex<State>>,
+    state: Arc<Mutex<SharedState>>,
     taskbar_msg: u32,
     hicon: HICON,
     before_exit: Box<dyn Fn() + Send>,
-    added: AtomicBool,
-    adds: AtomicU32,
+    repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Ctx {
     fn state(&self) -> State {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).menu
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     TogglePet,
     OpenSettings,
     OpenCalendar,
     ToggleMinimal,
     ToggleAutostart,
+    ScreenshotSaved(std::path::PathBuf),
+    ScreenshotStatus(String),
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -143,7 +143,7 @@ fn load_icon() -> Option<HICON> {
     load_resource_icon().or_else(load_embedded_icon)
 }
 
-fn add_icon(hwnd: HWND, hicon: HICON) -> bool {
+fn add_icon(hwnd: HWND, hicon: HICON, product_name: &str) -> bool {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -153,7 +153,7 @@ fn add_icon(hwnd: HWND, hicon: HICON) -> bool {
         hIcon: hicon,
         ..Default::default()
     };
-    fill_tip(&mut nid.szTip, "岛仔");
+    fill_tip(&mut nid.szTip, product_name);
     unsafe {
         if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
             // explorer 里已有同名残留时，用 MODIFY 顶掉
@@ -194,13 +194,13 @@ fn popup_menu(state: State) -> windows::core::Result<HMENU> {
         append(check(state.pet), CMD_MASCOT, PCWSTR(wide[1].as_ptr()));
         append(check(state.minimal), CMD_MINIMAL, PCWSTR(wide[2].as_ptr()));
         append(MF_SEPARATOR, 0, PCWSTR::null());
-        append(MF_STRING, CMD_SETTINGS, PCWSTR(wide[5].as_ptr()));
-        append(MF_STRING, CMD_ABOUT, PCWSTR(wide[3].as_ptr()));
+        append(MF_STRING, CMD_SETTINGS, PCWSTR(wide[3].as_ptr()));
         append(MF_STRING, CMD_EXIT, PCWSTR(wide[4].as_ptr()));
         Ok(menu)
     }
 }
 
+#[cfg(test)]
 fn menu_items(menu: HMENU) -> Vec<(String, bool, bool)> {
     unsafe {
         let count = GetMenuItemCount(menu);
@@ -221,45 +221,8 @@ fn menu_items(menu: HMENU) -> Vec<(String, bool, bool)> {
     }
 }
 
-fn about() {
-    let text = wide(&format!(
-        "岛仔 {}\n\nWindows 桌面灵动岛小助手\n退出请右键托盘图标，选择「退出」。",
-        env!("CARGO_PKG_VERSION")
-    ));
-    let title = wide("关于岛仔");
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
-}
-
-fn dump_menu(hwnd: HWND, ctx: &Ctx, menu: HMENU) {
-    if let Ok(path) = std::env::var("DAOZAI_TRAY_DUMP") {
-        let state = ctx.state();
-        let mut body = String::new();
-        body.push_str(&format!("hwnd=0x{:X}\n", hwnd.0 as usize));
-        body.push_str(&format!("icon_added={}\n", ctx.added.load(Ordering::Relaxed)));
-        body.push_str(&format!("icon_adds={}\n", ctx.adds.load(Ordering::Relaxed)));
-        body.push_str(&format!("autostart={}\n", state.autostart));
-        body.push_str(&format!("pet={}\nminimal={}\n", state.pet, state.minimal));
-        for (i, (text, checked, sep)) in menu_items(menu).into_iter().enumerate() {
-            if sep {
-                body.push_str(&format!("item{}=(separator)\n", i + 1));
-            } else {
-                body.push_str(&format!("item{}={}|checked={}\n", i + 1, text, u8::from(checked)));
-            }
-        }
-        let _ = std::fs::write(path, body);
-    }
-}
-
 fn show_menu_at(hwnd: HWND, ctx: &Ctx, x: i32, y: i32) {
     let Ok(menu) = popup_menu(ctx.state()) else { return };
-    dump_menu(hwnd, ctx, menu);
     unsafe {
         // 不先给前台，菜单会因为焦点切换立刻消失
         let _ = SetForegroundWindow(hwnd);
@@ -289,7 +252,6 @@ fn show_menu_at(hwnd: HWND, ctx: &Ctx, x: i32, y: i32) {
                 let _ = ctx.tx.send(Event::ToggleMinimal);
             }
             CMD_SETTINGS => {let _=ctx.tx.send(Event::OpenSettings);}
-            CMD_ABOUT => about(),
             CMD_EXIT => {
                 (ctx.before_exit)();
                 remove_icon(hwnd);
@@ -314,6 +276,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     let ctx = &*ctx_ptr;
+    if msg == WM_START_SCREENSHOT {
+        let tx = ctx.tx.clone();
+        let repaint = ctx.repaint.clone();
+        let product_name = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).product_name.clone();
+        crate::screenshot::start(hwnd, product_name, move |event| {
+            let _ = tx.send(event);
+            repaint();
+        });
+        return LRESULT(0);
+    }
     if msg == WM_TRAY {
         let mouse = (lp.0 as u32) & 0xffff;
         // 原版左右键同一个分支，没有双击行为
@@ -324,23 +296,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     if msg == WM_APP+4 {return LRESULT(ctx.tx.send(Event::OpenSettings).is_ok() as isize);}
     if msg == WM_APP+5 {return LRESULT(ctx.tx.send(Event::OpenCalendar).is_ok() as isize);}
-    if msg == WM_TRAY_DUMP {
-        if let Ok(menu) = popup_menu(ctx.state()) {
-            dump_menu(hwnd, ctx, menu);
-            unsafe {
-                let _ = DestroyMenu(menu);
-            }
-        }
-        return LRESULT(0);
-    }
-    if msg == WM_TRAY_MENU {
-        show_menu_at(hwnd, ctx, wp.0 as i32, lp.0 as i32);
-        return LRESULT(0);
-    }
     if ctx.taskbar_msg != 0 && msg == ctx.taskbar_msg {
-        let added = add_icon(hwnd, ctx.hicon);
-        ctx.added.store(added, Ordering::Relaxed);
-        ctx.adds.fetch_add(1, Ordering::Relaxed);
+        let state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = add_icon(hwnd, ctx.hicon, &state.product_name);
         return LRESULT(0);
     }
     match msg {
@@ -360,7 +318,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub struct Tray {
     hwnd: HWND,
     events: Receiver<Event>,
-    state: Arc<Mutex<State>>,
+    state: Arc<Mutex<SharedState>>,
     _thread: JoinHandle<()>,
 }
 
@@ -372,10 +330,17 @@ impl Tray {
 }
 
 impl Tray {
-    pub fn start(state: State) -> Option<Self> {Self::start_with_exit(state,||{})}
+    pub fn start(state: State) -> Option<Self> {
+        Self::start_with_exit(state, crate::model::DEFAULT_PRODUCT_NAME.to_owned(), || {}, || {})
+    }
 
-    pub(crate) fn start_with_exit(state: State,before_exit:impl Fn()+Send+'static) -> Option<Self> {
-        let shared = Arc::new(Mutex::new(state));
+    pub(crate) fn start_with_exit(
+        state: State,
+        product_name: String,
+        before_exit: impl Fn() + Send + 'static,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let shared = Arc::new(Mutex::new(SharedState { menu: state, product_name }));
         let (event_tx, event_rx) = channel();
         let (ready_tx, ready_rx) = channel();
         let thread_state = shared.clone();
@@ -404,7 +369,7 @@ impl Tray {
                 let hwnd = match CreateWindowExW(
                     WS_EX_TOOLWINDOW,
                     class,
-                    w!("岛仔托盘"),
+                    w!("alg托盘"),
                     WS_POPUP,
                     0,
                     0,
@@ -427,18 +392,18 @@ impl Tray {
                 };
                 let ctx = Box::new(Ctx {
                     before_exit:Box::new(before_exit),
+                    repaint: Arc::new(repaint),
                     tx: event_tx,
                     state: thread_state,
                     taskbar_msg: RegisterWindowMessageW(w!("TaskbarCreated")),
                     hicon,
-                    added: AtomicBool::new(false),
-                    adds: AtomicU32::new(0),
                 });
                 let ctx_ptr = Box::into_raw(ctx);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
-                let added = add_icon(hwnd, hicon);
-                (*ctx_ptr).added.store(added, Ordering::Relaxed);
-                (*ctx_ptr).adds.store(1, Ordering::Relaxed);
+                let added = {
+                    let state = (*ctx_ptr).state.lock().unwrap_or_else(|e| e.into_inner());
+                    add_icon(hwnd, hicon, &state.product_name)
+                };
                 let _ = ready_tx.send(Ok((hwnd.0 as isize, added)));
 
                 let mut msg = MSG::default();
@@ -480,10 +445,20 @@ impl Tray {
         if !sound {nid.dwInfoFlags.0|=0x10;}
         unsafe{let _=Shell_NotifyIconW(NIM_MODIFY,&nid);}
     }
-    pub fn sync(&self, state: State) {
+    pub fn sync(&self, state: State, product_name: &str) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard != state {
-            *guard = state;
+        guard.menu = state;
+        if guard.product_name != product_name {
+            guard.product_name = product_name.to_owned();
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            fill_tip(&mut nid.szTip, product_name);
+            unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &nid); }
         }
     }
 
@@ -493,6 +468,10 @@ impl Tray {
             out.push(e);
         }
         out
+    }
+
+    pub fn request_screenshot(&self) -> bool {
+        unsafe { PostMessageW(self.hwnd, WM_START_SCREENSHOT, WPARAM(0), LPARAM(0)).is_ok() }
     }
 }
 
@@ -609,10 +588,10 @@ mod tests {
         ] {
             let menu = popup_menu(state).expect("创建菜单");
             let items = menu_items(menu);
-            assert_eq!(items.len(), 7, "6 项 + 1 分隔线");
+            assert_eq!(items.len(), 6, "5 项 + 1 分隔线");
             assert!(items[3].2, "第 4 项是分隔线");
             let texts: Vec<_> = items.iter().filter(|i| !i.2).map(|i| i.0.as_str()).collect();
-            assert_eq!(texts, ["开机启动", "吉祥物", "极简刘海", "设置…", "关于岛仔", "退出"]);
+            assert_eq!(texts, ["开机启动", "吉祥物", "极简刘海", "设置…", "退出"]);
             assert_eq!([items[0].1, items[1].1, items[2].1], want, "勾选态应与状态一致");
             unsafe {
                 let _ = DestroyMenu(menu);
@@ -622,7 +601,7 @@ mod tests {
 
     #[test]
     fn labels_are_fixed_chinese() {
-        assert_eq!(labels(), ["开机启动", "吉祥物", "极简刘海", "关于岛仔", "退出", "设置…"]);
+        assert_eq!(labels(), ["开机启动", "吉祥物", "极简刘海", "设置…", "退出"]);
     }
 
     #[test]
@@ -641,8 +620,8 @@ mod tests {
     #[test]
     fn menu_ids_match_original() {
         assert_eq!(
-            [CMD_EXIT, CMD_START, CMD_MASCOT, CMD_ABOUT, CMD_MINIMAL],
-            [1, 2, 3, 4, 5]
+            [CMD_EXIT, CMD_START, CMD_MASCOT, CMD_MINIMAL, CMD_SETTINGS],
+            [1, 2, 3, 5, 6]
         );
     }
 }
@@ -657,7 +636,7 @@ fn request_existing_window(hwnd:HWND,calendar:bool)->bool {unsafe{
 
 pub fn activate_existing(calendar:bool)->bool {unsafe{
     let Ok(tray)=FindWindowW(w!("DaozaiTray"),PCWSTR::null()) else{return false;};
-    let Ok(window)=FindWindowW(PCWSTR::null(),w!("岛仔")) else{return false;};
+    let Ok(window)=FindWindowW(PCWSTR::null(),w!("alg")) else{return false;};
     let(mut tray_pid,mut window_pid)=(0,0);
     GetWindowThreadProcessId(tray,Some(&mut tray_pid));
     GetWindowThreadProcessId(window,Some(&mut window_pid));

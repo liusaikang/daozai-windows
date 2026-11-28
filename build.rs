@@ -7,10 +7,13 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn find_rc() -> Option<PathBuf> {
-    let roots = [
-        r"C:\Program Files (x86)\Windows Kits\10\bin",
-        r"C:\Program Files\Windows Kits\10\bin",
+    let mut roots = vec![
+        PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin"),
+        PathBuf::from(r"C:\Program Files\Windows Kits\10\bin"),
     ];
+    if let Some(sdk) = env::var_os("WindowsSdkDir") {
+        roots.push(PathBuf::from(sdk).join("bin"));
+    }
     let mut found: Vec<PathBuf> = Vec::new();
     for root in roots {
         let Ok(entries) = fs::read_dir(root) else { continue };
@@ -33,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=assets/daozai.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

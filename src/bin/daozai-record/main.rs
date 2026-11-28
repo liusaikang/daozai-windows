@@ -448,8 +448,6 @@ fn main() {
             browser_at_top:None,
             media: media.np.clone(),
             volume: Some((62, false)),
-            bt: Vec::new(),
-            bt_ready: true,
             screen: None,
             backdrop: None,
             glass_blur: false,

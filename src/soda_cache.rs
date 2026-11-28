@@ -114,21 +114,9 @@ pub fn fingerprint()->Option<(std::time::SystemTime,u64)>{
     Some((meta.modified().ok()?,meta.len()))
 }
 
-/// 本地读取未命中的原因，写入歌词诊断日志，便于定位「为什么没词」。
+/// 本地缓存读取失败的类型。
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Miss {Missing,TooLarge,Busy,Format,NoMatch}
-impl Miss {
-    pub fn label(self)->&'static str {
-        match self {
-            Self::Missing=>"缓存文件不存在",
-            Self::TooLarge=>"缓存文件超过上限",
-            Self::Busy=>"汽水正在写入",
-            Self::Format=>"缓存格式无法识别",
-            Self::NoMatch=>"缓存中暂无此歌歌词",
-        }
-    }
-}
-
 /// 只防异常文件：Windows 下按需映射，不再整份复制进内存，正常缓存再大也不受影响。
 const LIMIT:u64=1024*1024*1024;
 

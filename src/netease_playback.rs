@@ -51,7 +51,7 @@ fn track(value:&serde_json::Value)->Option<(NowPlaying,String)>{
     let artist=t.get("artists").and_then(|a|a.as_array()).map(|a|a.iter().filter_map(|a|a.get("name")?.as_str()).collect::<Vec<_>>().join("/")).unwrap_or_default();
     let album=t.pointer("/album/name").and_then(|v|v.as_str()).unwrap_or_default();
     if title.is_empty(){return None;}
-    if [title.len(),artist.len(),album.len()].into_iter().any(|size|size>4096){crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return None;}
+    if [title.len(),artist.len(),album.len()].into_iter().any(|size|size>4096){return None;}
     let duration=t.get("duration").and_then(|v|v.as_f64()).unwrap_or_default()/1000.0;
     if !duration.is_finite() || !(0.0..86400.0).contains(&duration){return None;}
     let cover=t.pointer("/album/picUrl").and_then(|v|v.as_str()).and_then(cover_url).unwrap_or_default();
@@ -186,7 +186,7 @@ fn fetch_detail(id:u64)->Option<(NowPlaying,String)>{
         .set("Referer","https://music.163.com").set("Accept","application/json").call().ok()?;
     let limit=256*1024;let mut bytes=Vec::new();
     response.into_reader().take(limit+1).read_to_end(&mut bytes).ok()?;
-    if bytes.len()>limit as usize{crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return None;}
+    if bytes.len()>limit as usize{return None;}
     detail_from(&serde_json::from_slice(&bytes).ok()?,id)
 }
 
@@ -405,7 +405,7 @@ fn queue_lookup(root:&Path,id:u64)->QueueLookup{
                 Err(_)=>return Err(()),
             };
             // 超过上限的文件不变就一直超限，按「没有」处理，不反复尝试。
-            if file.metadata().map_err(|_|())?.len()>QUEUE_LIMIT{crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return Ok(None);}
+            if file.metadata().map_err(|_|())?.len()>QUEUE_LIMIT{return Ok(None);}
             search_queue(std::io::BufReader::new(file),key,id)
         })();
         let found=match found {Ok(Some(found))=>found,Ok(None)=>continue,Err(())=>{unreadable=true;continue;}};

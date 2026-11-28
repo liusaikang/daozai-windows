@@ -126,18 +126,18 @@ fn ready_with_paths(target:Target,paths:&[String])->bool{
 }
 fn open(unread:Unread,paths:&[String],_:bool)->Result<(),OpenError>{unsafe{
     let window=HWND(unread.window as *mut _);
-    if unread.pid==0 || window_pid(window)!=unread.pid {wake_step("提醒窗口已不属于该账号");return Err(OpenError::Unavailable);}
-    if !main_window(window,unread.source){wake_step(format!("提醒窗口不是主窗口（{}）",describe_window(window)));return Err(OpenError::Unavailable);}
-    if !matches(window,paths){wake_step("提醒窗口所属程序不在已知安装路径中");return Err(OpenError::Unavailable);}
+    if unread.pid==0 || window_pid(window)!=unread.pid {return Err(OpenError::Unavailable);}
+    if !main_window(window,unread.source){return Err(OpenError::Unavailable);}
+    if !matches(window,paths){return Err(OpenError::Unavailable);}
     // 不执行协议、托盘回调或鼠标键盘模拟，只恢复该消息保存的主窗口。
-    wake_step(format!("切前台 {}",describe_window(window)));
+
     match wake_route(unread.source,IsWindowVisible(window).as_bool(),IsIconic(window).as_bool()) {
         WakeRoute::Restore=>{let _=ShowWindowAsync(window,SW_RESTORE);}
         WakeRoute::Show=>{let _=ShowWindowAsync(window,SW_SHOW);}
         WakeRoute::Relaunch=>return relaunch(window,unread.pid,paths),
         WakeRoute::Focus=>{}
     }
-    if SetForegroundWindow(window).as_bool(){wake_step("系统已接受");Ok(())}else{wake_step("系统拒绝切前台");Err(OpenError::Unavailable)}
+    if SetForegroundWindow(window).as_bool(){Ok(())}else{Err(OpenError::Unavailable)}
 }}
 
 #[derive(Debug,PartialEq,Eq)]
@@ -154,22 +154,22 @@ fn wake_route(source:Messenger,visible:bool,iconic:bool)->WakeRoute {
 
 /// 启动提醒窗口所属进程自己的程序（单实例：不会多开，飞书把已有主窗口显示出来），再等窗口出现。
 unsafe fn relaunch(window:HWND,pid:u32,paths:&[String])->Result<(),OpenError>{
-    let Some(path)=crate::smtc::player_process::image_path(pid) else{wake_step("无法读取客户端程序路径");return Err(OpenError::Unavailable);};
+    let Some(path)=crate::smtc::player_process::image_path(pid) else{return Err(OpenError::Unavailable);};
     // 只启动已核实属于该客户端（安装路径或文件名加发行商签名）的程序。
-    if !path_allowed(&normalized(&path),paths) {wake_step("客户端程序不在已知安装路径中");return Err(OpenError::Unavailable);}
+    if !path_allowed(&normalized(&path),paths) {return Err(OpenError::Unavailable);}
     let directory=std::path::Path::new(&path).parent().map(std::path::Path::to_path_buf);
     let mut command=std::process::Command::new(&path);
     if let Some(directory)=directory {command.current_dir(directory);}
-    wake_step("窗口在托盘中，由客户端自己显示主窗口");
+
     if command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_err(){
-        wake_step("启动客户端程序失败");return Err(OpenError::Unavailable);
+        return Err(OpenError::Unavailable);
     }
     let until=std::time::Instant::now()+std::time::Duration::from_secs(3);
     while std::time::Instant::now()<until {
-        if IsWindowVisible(window).as_bool(){let _=SetForegroundWindow(window);wake_step("客户端已显示主窗口");return Ok(());}
+        if IsWindowVisible(window).as_bool(){let _=SetForegroundWindow(window);return Ok(());}
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    wake_step("客户端 3 秒内没有显示主窗口");Err(OpenError::Unavailable)
+    Err(OpenError::Unavailable)
 }
 
 #[cfg(test)]
@@ -204,12 +204,8 @@ mod tests{
         let [target]=accounts.as_slice() else{panic!("应只有一个飞书主窗口：{}",accounts.len())};
         let window=HWND(target.unread.window as *mut _);
         assert!(!IsWindowVisible(window).as_bool(),"请先把飞书关到托盘");
-        crate::messenger::windows::take_wake_steps();
         let result=open(target.unread,&paths,true);
-        let steps=crate::messenger::windows::take_wake_steps();
-        eprintln!("{steps:?}");
         assert_eq!(result,Ok(()));assert!(IsWindowVisible(window).as_bool());
-        assert!(steps.iter().any(|s|s.contains("由客户端自己显示")));
     }}
     #[test]
     fn main_window_rules_exclude_login_popups_and_cross_client_windows(){

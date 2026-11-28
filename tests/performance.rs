@@ -25,7 +25,7 @@ fn background_service_sample(){
     let service=std::env::var("DAOZAI_PERF_SERVICE").unwrap_or_else(|_|"idle".into());
     let context=eframe::egui::Context::default();
     let media=daozai::smtc::shared();
-    let(mut bluetooth,mut system,mut notifications)=(None,None,None);
+    let (mut system,mut notifications)=(None,None);
     let mut mail=None;
     let mut mail_events=Vec::new();
     let (mut calendar,mut quota)=(None,None);
@@ -33,7 +33,6 @@ fn background_service_sample(){
     let (mut calendar_events,mut quota_events)=(Vec::new(),Vec::new());
     match service.as_str(){
         "media"=>{daozai::smtc::spawn_poller(media.clone(),context);},
-        "bluetooth"=>bluetooth=Some(daozai::bt::spawn()),
         "system"=>system=Some(daozai::system::observe(context,Default::default(),None)),
         "notifications"=>notifications=Some(daozai::system::connect(context,daozai::messenger::NotificationFilter::All).expect("已有通知权限")),
         "mail"=>{
@@ -47,7 +46,6 @@ fn background_service_sample(){
     }
     let before=sample();let started=Instant::now();
     while started.elapsed()<Duration::from_secs(20){
-        if let Some(service)=&bluetooth{while service.rx.try_recv().is_ok(){}}
         if let Some(rx)=&system{while rx.try_recv().is_ok(){}}
         if let Some(rx)=&notifications{while rx.try_recv().is_ok(){}}
         if let Some(worker)=&mail{while let Some(event)=worker.try_recv(){mail_events.push(event);}}

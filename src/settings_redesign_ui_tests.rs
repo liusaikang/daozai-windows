@@ -40,7 +40,7 @@ fn merged_switches_keep_enabled_users_unchanged(){
 #[test]
 fn merged_mail_switch_keeps_last_page_behavior(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();h.frame(vec![]);
-    h.app.settings.visible_pages=[false;9];h.app.settings.visible_pages[crate::app::MAIL_PAGE]=true;
+    h.app.settings.visible_pages=[false;crate::app::PAGE_COUNT];h.app.settings.visible_pages[crate::app::MAIL_PAGE]=true;
     h.app.settings.mail_enabled=false;
     h.app.migrate_merged_switches();
     assert!(h.app.settings.visible_pages[crate::app::MAIL_PAGE]);
@@ -48,7 +48,7 @@ fn merged_mail_switch_keeps_last_page_behavior(){
     assert!(!h.app.mail_active());
 }
 
-/// 旧的分页序号（岛上入口、更新提示等按序号跳转）仍能打开合并后的页面，每个序号只属于一个侧栏项。
+/// 旧的分页序号（岛上入口按序号跳转）仍能打开合并后的页面，每个序号只属于一个侧栏项。
 #[test]
 fn settings_old_tab_numbers_open_merged_pages(){
     use crate::extras::settings_tab_group_for_tests as group;
@@ -56,7 +56,7 @@ fn settings_old_tab_numbers_open_merged_pages(){
     assert_eq!(group(4),"待办与置物");assert_eq!(group(5),"待办与置物");
     assert_eq!(group(6),"消息提醒");assert_eq!(group(7),"邮箱");assert_eq!(group(8),"日程");
     assert_eq!(group(0),"通用");assert_eq!(group(13),"外观");assert_eq!(group(14),"位置");
-    assert_eq!(group(10),"页面管理");assert_eq!(group(9),"关于");
+    assert_eq!(group(10),"页面管理");assert_eq!(group(9),"通用","旧的关于入口回到通用");
 }
 
 /// 每个分页都能正常绘制（含功能关闭时的提示），不会因为挪动布局而崩溃。
@@ -69,14 +69,15 @@ fn settings_every_tab_renders_with_modules_on_and_off(){
         for tab in 0..=14 {
             h.app.settings_tab=tab;
             for _ in 0..2 {let _=h.ctx.run(egui::RawInput::default(),|ctx|h.app.settings_ui(ctx,false));}
-            assert_eq!(h.app.settings_tab,tab,"绘制分页 {tab} 不应自行跳转");
+            let expected=if tab==9 {0} else {tab};
+            assert_eq!(h.app.settings_tab,expected,"分页 {tab} 的显示位置不符");
         }
     }
 }
 
-/// 设置窗口拉到最小（600×450）时，侧栏 13 项都在可见区内，「关于」不会被挤出去。
+/// 设置窗口拉到最小（600×450）时，侧栏的功能入口仍在可见区内。
 #[test]
-fn settings_sidebar_keeps_about_visible_at_minimum_height(){
+fn settings_sidebar_keeps_feature_tabs_visible_at_minimum_height(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.open_settings();h.ctx.set_embed_viewports(false);
     let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();
@@ -88,7 +89,8 @@ fn settings_sidebar_keeps_about_visible_at_minimum_height(){
     });
     for _ in 0..3 {let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
     let frame=output.lock().unwrap().take().unwrap();
-    for label in ["通用","天气","关于"] {
+    assert!(!frame.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.text()=="关于")));
+    for label in ["通用","天气","AI 额度"] {
         let rect=frame.shapes.iter().find_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()==label && t.pos.x<180.0=>Some(t.visual_bounding_rect()),_=>None})
             .unwrap_or_else(||panic!("侧栏缺少 {label}"));
         assert!(rect.bottom()<=450.0,"{label} 超出窗口底部：{rect:?}");

@@ -271,7 +271,6 @@ unsafe fn covering_monitor(hwnd: HWND) -> Option<crate::display_layout::Bounds> 
     // 以客户区是否盖满整屏为准，不看样式位：有的游戏全屏时保留标题栏样式和最大化标志、
     // 实际并不画标题栏，按样式位判断会把它们当成普通最大化（0.6.65 的无畏契约回归）。
     if covers && IsZoomed(hwnd).as_bool() && !client_covers(hwnd, &info.rcMonitor) {
-        #[cfg(not(test))] log_maximized_exclusion(hwnd, r, info.rcMonitor);
         return None;
     }
     covers.then_some(crate::display_layout::Bounds {left:info.rcMonitor.left,top:info.rcMonitor.top,right:info.rcMonitor.right,bottom:info.rcMonitor.bottom})
@@ -286,26 +285,6 @@ unsafe fn client_covers(hwnd: HWND, monitor: &RECT) -> bool {
     let (mut tl, mut br) = (POINT { x: c.left, y: c.top }, POINT { x: c.right, y: c.bottom });
     if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() { return false; }
     tl.x <= monitor.left && tl.y <= monitor.top && br.x >= monitor.right && br.y >= monitor.bottom
-}
-
-/// 诊断：盖满屏幕却按普通最大化处理（不隐藏岛仔）的窗口，每个窗口只记一次，便于核对用户反馈。
-#[cfg(not(test))]
-unsafe fn log_maximized_exclusion(hwnd: HWND, window: RECT, monitor: RECT) {
-    use std::sync::Mutex;
-    static LOGGED: Mutex<isize> = Mutex::new(0);
-    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-    if *logged == hwnd.0 as isize { return; }
-    *logged = hwnd.0 as isize;
-    let mut cls = [0u16; 128];
-    let n = GetClassNameW(hwnd, &mut cls);
-    let mut c = RECT::default();
-    let _ = GetClientRect(hwnd, &mut c);
-    let line = format!("{} 普通最大化不隐藏：类名={} 样式=0x{:08x} 扩展=0x{:08x} 窗口={:?} 客户区={}×{} 屏幕={:?}",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), String::from_utf16_lossy(&cls[..n.max(0) as usize]),
-        GetWindowLongPtrW(hwnd, GWL_STYLE) as u32, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
-        (window.left, window.top, window.right, window.bottom), c.right - c.left, c.bottom - c.top,
-        (monitor.left, monitor.top, monitor.right, monitor.bottom));
-    crate::resources::append_log(&crate::model::config_dir().join("diagnostics"), "fullscreen.log", &line);
 }
 
 pub fn fullscreen() -> Option<crate::display_layout::Bounds> {
@@ -729,11 +708,7 @@ fn connect_inner(ctx:eframe::egui::Context,filter:crate::messenger::Notification
                     let (version,body)=baseline.observe(number,created,client,tracked,body);
                     current.insert(number,version);
                     if let Some(body)=body{
-                        let target=client.filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast).map(|client|(client,accounts.target(client,number,created)))
-                            .and_then(|(client,target)|{
-                                if target.is_none(){crate::messenger::windows::trace(format!("通知 {id}·创建 {created} 未能绑定 {} 账号",client.name()));}
-                                target
-                            });
+                        let target=client.filter(|client|client.adapter().capture==crate::messenger::Capture::SystemToast).and_then(|client|accounts.target(client,number,created));
                         if !body.trim().is_empty(){messages.push((created,app,id,body,target));}
                     }
                 }

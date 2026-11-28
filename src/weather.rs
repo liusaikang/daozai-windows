@@ -178,11 +178,11 @@ fn get(agent: &ureq::Agent, url: &url::Url, service: &str) -> Result<Value, Stri
 }
 
 fn get_with_proxy(agent: &ureq::Agent, url: &url::Url, service: &str, proxy: Option<&str>) -> Result<Value, String> {
-    match request(agent,url,service,"direct") {
+    match request(agent,url) {
         Ok(value)=>Ok(value),
         Err((error,retryable))=>{
             if retryable {if let Some(proxy)=proxy {
-                return request(&http_agent_for(Some(proxy)),url,service,"proxy")
+                return request(&http_agent_for(Some(proxy)),url)
                     .map_err(|(last,_)|format!("{service}：直连{error}；代理{last}"));
             }}
             Err(format!("{service}：{error}"))
@@ -190,15 +190,12 @@ fn get_with_proxy(agent: &ureq::Agent, url: &url::Url, service: &str, proxy: Opt
     }
 }
 
-fn request(agent: &ureq::Agent, url: &url::Url, service: &str, route: &str) -> Result<Value,(String,bool)> {
-    let start=std::time::Instant::now();
-    let mut detail="ok".to_string();
-    let result=agent.get(url.as_str()).set("Accept", "application/json").set("User-Agent",concat!("Daozai/",env!("CARGO_PKG_VERSION"))).call()
+fn request(agent: &ureq::Agent, url: &url::Url) -> Result<Value,(String,bool)> {
+    agent.get(url.as_str()).set("Accept", "application/json").set("User-Agent",concat!("Daozai/",env!("CARGO_PKG_VERSION"))).call()
         .map_err(|error| match error {
-            ureq::Error::Status(code, _) => {detail=format!("http_{code}");(format!("服务返回 {code}"),code>=500 || code==403 || code==408)},
+            ureq::Error::Status(code, _) => (format!("服务返回 {code}"),code>=500 || code==403 || code==408),
             ureq::Error::Transport(error) => {
                 let io_kind=std::error::Error::source(&error).and_then(|cause|cause.downcast_ref::<std::io::Error>()).map(|error|error.kind());
-                detail=format!("{:?}/{io_kind:?}",error.kind());
                 let message=match error.kind() {
                     ureq::ErrorKind::Dns => "域名解析失败",
                     ureq::ErrorKind::ProxyConnect => "代理连接失败",
@@ -209,13 +206,7 @@ fn request(agent: &ureq::Agent, url: &url::Url, service: &str, route: &str) -> R
                 (message.to_string(),true)
             }
         })
-        .and_then(|response|json(response).map_err(|error|{detail="invalid_response".into();(error,true)}));
-    if !cfg!(test) {
-        // 只记录环节、域名与错误类别，不记录查询参数、IP、坐标或代理地址。
-        crate::resources::append_log(&crate::model::config_dir().join("diagnostics"),"weather-network.log",
-            &format!("time={} stage={service} route={route} host={} elapsed_ms={} result={detail}",chrono::Utc::now().timestamp(),url.host_str().unwrap_or_default(),start.elapsed().as_millis()));
-    }
-    result
+        .and_then(|response|json(response).map_err(|error|(error,true)))
 }
 
 fn network_proxy() -> Option<String> {
@@ -247,7 +238,7 @@ fn locate_with_sources(agent: &ureq::Agent, sources: &[(&str,bool)], proxy: Opti
         for (index,&(address,backup)) in sources.iter().enumerate() {
             if !retry[index] {continue;}
             let url=url::Url::parse(address).map_err(|_|"定位服务地址无效")?;
-            match request(client,&url,"自动定位",if through_proxy{"proxy"}else{"direct"}) {
+            match request(client,&url) {
                 Ok(value)=>{
                     retry[index]=false;
                     match parse_location(&value,backup) {Ok(position)=>return Ok(position),Err(error)=>last_error=error}

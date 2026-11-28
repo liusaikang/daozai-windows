@@ -110,13 +110,13 @@ impl Provider {
             ],
             Provider::ICloud => [
                 "用浏览器打开 account.apple.com，登录 Apple 账户",
-                "登录与安全 → App 专用密码 → 生成一个（名称可填「岛仔」）",
+                "登录与安全 → App 专用密码 → 生成一个（名称可填「alg」）",
                 "用户名填 Apple ID 邮箱，密码填刚生成的 App 专用密码",
             ],
             Provider::Custom => [
                 "服务器填日历服务的 CalDAV 地址，例如 https://example.com/remote.php/dav",
                 "用户名和密码用该服务的账号；支持「应用密码」的建议单独生成一个",
-                "只读同步；岛仔会自动发现账号下所有日历",
+                "只读同步，自动发现账号下所有日历",
             ],
             Provider::Exchange => [
                 "服务器填 Exchange 邮件服务器地址，例如 mail.example.com，可向公司 IT 获取",
@@ -540,7 +540,7 @@ fn agent() -> Result<ureq::Agent, Failure> {
     // 仅日历使用系统证书验证，继承用户已信任的自签证书和私有 CA。
     #[cfg(windows)]
     let builder = builder.tls_connector(std::sync::Arc::new(native_tls::TlsConnector::new()
-        .map_err(|_| Failure::text("无法初始化日历安全连接，请重启岛仔后重试"))?));
+        .map_err(|_| Failure::text("无法初始化日历安全连接，请重启应用后再试"))?));
     Ok(builder.build())
 }
 
@@ -664,20 +664,10 @@ pub struct Fetched {
     pub report:ReadReport,
 }
 
-fn record_fetch(provider:Provider,scope:&str,result:&Result<Fetched,Failure>){
-    if cfg!(test){return;}
-    let empty=ReadReport::default();
-    let (report,parsed,status)=match result{Ok(f)=>(&f.report,f.events.len(),f.report.status),Err(e)=>(e.report.as_ref().unwrap_or(&empty),0,e.status.or(e.report.as_ref().and_then(|report|report.status)))};
-    let reason=result.as_ref().err().map_or("none",|error|error.kind);
-    let line=format!("provider={} scope={scope} error={} reason={reason} calendars={} failed={} received={} parsed_instances={parsed} outside={} invalid={} unsupported={} cancelled={} limited={} status={}",provider.key(),result.is_err(),report.calendars,report.failed,report.received,report.outside,report.invalid,report.unsupported,report.cancelled,report.limited,status.unwrap_or(0));
-    crate::resources::append_log(&crate::model::config_dir().join("diagnostics"),"calendar.log",&format!("{} {line}",chrono::Utc::now().timestamp()));
-}
-
 /// 发现日历 → 查询滚动的 24 小时时间窗口 → 解析。
 pub fn fetch(cfg: &Config, password: &str) -> Result<Fetched, Failure> {
     let now = chrono::Utc::now();
-    let result=fetch_range(cfg, password, now - chrono::Duration::minutes(1), now + chrono::Duration::seconds(WINDOW_SECS));
-    record_fetch(cfg.provider,"upcoming",&result);result
+    fetch_range(cfg, password, now - chrono::Duration::minutes(1), now + chrono::Duration::seconds(WINDOW_SECS))
 }
 
 pub fn month_start(date: NaiveDate) -> NaiveDate { date.with_day(1).unwrap() }
@@ -693,7 +683,7 @@ pub fn fetch_month(cfg: &Config, password: &str, month: NaiveDate) -> Result<Fet
     let first = month_start(month);
     let end = first.checked_add_months(chrono::Months::new(1)).unwrap();
     let utc = |date: NaiveDate| date.and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).earliest().unwrap().with_timezone(&chrono::Utc);
-    let result=fetch_range(cfg, password, utc(first), utc(end));record_fetch(cfg.provider,"month",&result);result
+    fetch_range(cfg, password, utc(first), utc(end))
 }
 
 fn fetch_range(cfg: &Config, password: &str, lo: chrono::DateTime<chrono::Utc>, hi: chrono::DateTime<chrono::Utc>) -> Result<Fetched, Failure> {

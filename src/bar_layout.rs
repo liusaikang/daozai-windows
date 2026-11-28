@@ -15,11 +15,38 @@ pub(crate) const BELL: usize = 8;
 pub(crate) const PET: usize = 9;
 /// 天气徽标的基础槽宽；温度文字更长时由 `widen` 补足。
 pub(crate) const WEATHER_WIDTH: f32 = 38.0;
-const WIDTHS: [f32; 10] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,32.0];
+pub(crate) const SCREENSHOT: usize = 10;
+pub(crate) const SCREENSHOT_WIDTH: f32 = 21.0;
+pub(crate) const HAS_SCREENSHOT: bool = cfg!(all(windows, feature = "lite"));
+pub(crate) const RESOURCE: usize = 11;
+pub(crate) const RESOURCE_WIDTH: f32 = 26.0;
+const WIDTHS: [f32; 12] = [44.0,20.0,27.0,27.0,27.0,WEATHER_WIDTH,14.0,crate::focus_bar::WIDTH,20.0,32.0,SCREENSHOT_WIDTH,RESOURCE_WIDTH];
 
 pub(crate) const DEFAULT_ORDER: [usize;7]=[BATTERY,PET,CLOCK,WEATHER,QUOTA,MUSIC,FOCUS];
 pub(crate) fn valid_order(order:&[usize])->bool {
-    order.len()==DEFAULT_ORDER.len() && DEFAULT_ORDER.iter().all(|slot|order.iter().filter(|value|*value==slot).count()==1)
+    let expected = DEFAULT_ORDER.len() + usize::from(order.contains(&SCREENSHOT)) + usize::from(order.contains(&RESOURCE));
+    order.len() == expected && DEFAULT_ORDER.iter().all(|slot| order.iter().filter(|value| *value == slot).count() == 1) &&
+        order.iter().all(|slot| DEFAULT_ORDER.contains(slot) || matches!(*slot, SCREENSHOT | RESOURCE))
+}
+
+pub(crate) fn default_order(battery: bool) -> Vec<usize> {
+    let mut order = if battery { DEFAULT_ORDER.to_vec() } else { vec![QUOTA,PET,CLOCK,WEATHER,BATTERY,MUSIC,FOCUS] };
+    if HAS_SCREENSHOT { order.push(SCREENSHOT); }
+    if crate::app::RESOURCE_AVAILABLE { order.push(RESOURCE); }
+    order
+}
+
+pub(crate) fn editable_order(saved: &[usize], battery: bool) -> Vec<usize> {
+    if !valid_order(saved) { return default_order(battery); }
+    let mut order = saved.to_vec();
+    for (slot, available) in [(SCREENSHOT,HAS_SCREENSHOT),(RESOURCE,crate::app::RESOURCE_AVAILABLE)] {
+        if available {
+            if !order.contains(&slot) { order.push(slot); }
+        } else {
+            order.retain(|&item| item != slot);
+        }
+    }
+    order
 }
 
 pub(crate) fn animations_enabled()->bool {
@@ -73,6 +100,13 @@ impl Layout {
         for value in x.iter_mut().flatten() {*value-=width/2.0;}
         Self {width:width.max(96.0),x,widths,quotas}
     }
+    pub fn include_control(&mut self, slot: usize) {
+        let width = self.widths[slot];
+        let extension = width + 12.0;
+        for x in self.x.iter_mut().flatten() { *x -= extension / 2.0; }
+        self.width += extension;
+        self.x[slot] = Some(self.width/2.0 - 16.0 - width/2.0);
+    }
     pub fn quota_slots(&self)->impl Iterator<Item=usize> { (0..self.quotas).map(quota_slot) }
     /// 把某个槽加宽 extra：其余槽对称让位并记入总宽。点数文字、时段时钟、天气温度共用。
     pub fn widen(&mut self,slot:usize,extra:f32){
@@ -122,7 +156,7 @@ pub(crate) struct Motion {
     initialized: bool,
 }
 impl Default for Motion {
-    fn default()->Self {Self {target:Layout::new(false,0,false,false,false,false,false),positions:vec![Spring::new(0.0,360.0,0.76);10],initialized:false}}
+    fn default()->Self {Self {target:Layout::new(false,0,false,false,false,false,false),positions:vec![Spring::new(0.0,360.0,0.76);WIDTHS.len()],initialized:false}}
 }
 impl Motion {
     pub fn step(&mut self,target:Layout,dt:f32,animate:bool) {
@@ -177,7 +211,7 @@ mod tests {
             assert!(boxes.windows(2).all(|pair|pair[1].0-pair[0].1>=6.9),"排序和加宽后组件不能重叠");
         }}
     }
-    #[test] fn deepseek_balance_follows_more_and_never_overlaps(){
+    #[test] fn wide_quota_tail_never_overlaps_other_components(){
         for order in [DEFAULT_ORDER,[FOCUS,MUSIC,QUOTA,CLOCK,WEATHER,PET,BATTERY]] {for quotas in 1..=6 {for battery in [false,true]{
             let mut layout=Layout::new(battery,quotas,true,true,false,true,false);layout.reorder(&order);layout.balance_tail(quotas-1,76.0);layout.widen_clock(40.0);
             let mut boxes:Vec<_>=layout.x.iter().enumerate().filter_map(|(i,x)|x.map(|x|{let width=layout.widths[i];(x-width/2.0,x+width/2.0)})).collect();boxes.sort_by(|a,b|a.0.total_cmp(&b.0));

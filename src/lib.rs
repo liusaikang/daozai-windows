@@ -6,7 +6,6 @@
 //! - `native` / `tray`：仅 Windows 的窗口区域、命中穿透与托盘
 
 pub mod display_layout;
-pub mod diagnostics_tool;
 pub mod rtl_text;
 mod mail_privacy;
 pub mod poll_clock;
@@ -14,10 +13,14 @@ pub mod resources;
 pub mod anim;
 pub mod oled_shift;
 pub mod app;
+mod screenshot_button;
+mod resource_monitor;
+mod resource_ui;
+mod lan_transfer;
+mod lan_transfer_ui;
 pub mod messenger;
 pub mod child_process;
 mod settings_window;
-pub mod bt;
 pub mod calendar;
 mod calendar_ui;
 mod local_calendar;
@@ -36,7 +39,6 @@ pub mod clipboard;
 pub mod side_dock;
 mod task_picker;
 pub mod model;
-pub mod renderer;
 pub mod otp;
 pub mod quota;
 mod quota_ui;
@@ -67,9 +69,6 @@ pub mod smtc;
 pub mod music_volume;
 pub mod theme;
 pub mod settings_theme;
-mod updates;
-#[cfg(windows)]
-pub use updates::record_install_size;
 
 #[cfg(windows)]
 pub mod native;
@@ -77,6 +76,8 @@ pub mod native;
 pub mod wechat;
 #[cfg(windows)]
 pub mod tray;
+#[cfg(windows)]
+mod screenshot;
 
 #[cfg(test)]
 mod ui_tests;

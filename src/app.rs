@@ -34,6 +34,12 @@ pub const MAIL_PAGE: usize = 5;
 pub const QUOTA_PAGE: usize = 6;
 pub const CALENDAR_PAGE: usize = 7;
 pub const WEATHER_PAGE: usize = 8;
+pub(crate) const RESOURCE_PAGE: usize = 9;
+pub(crate) const TRANSFER_PAGE: usize = 10;
+pub(crate) const PAGE_COUNT: usize = 11;
+pub(crate) const TRANSFER_AVAILABLE: bool = cfg!(all(windows, feature = "lite"));
+pub(crate) const RESOURCE_AVAILABLE: bool = cfg!(all(windows, feature = "lite"));
+const RESOURCE_HOVER_DELAY: f64 = 0.35;
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
@@ -78,8 +84,15 @@ fn pill_shadow(painter:&egui::Painter,rect:Rect,radius:f32,strength:f32){
         painter.rect_filled(r,radius+grow*0.8,Color32::from_black_alpha((255.0*a*strength) as u8));
     }
 }
-pub(crate) const PAGE_NAMES: [&str; 9] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气"];
-pub(crate) const PAGE_SETTINGS_TABS: [usize; 9] = [1,2,3,5,4,7,11,8,12];
+pub(crate) const PAGE_NAMES: [&str; PAGE_COUNT] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气", "资源监控", "扫码传文件"];
+pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_COUNT] = [1,2,3,5,4,7,11,8,12,16,17];
+const CLICK_TO_EXPAND: bool = cfg!(feature = "lite");
+
+pub(crate) const fn page_available(page: usize) -> bool {
+    if page == RESOURCE_PAGE { return RESOURCE_AVAILABLE; }
+    if page == TRANSFER_PAGE { return TRANSFER_AVAILABLE; }
+    page < RESOURCE_PAGE && (!cfg!(feature = "lite") || matches!(page, MUSIC_PAGE | SHELF_PAGE | QUOTA_PAGE))
+}
 
 // ---------- 动效参数 ----------
 /// 悬停意图缓冲：光标停留这么久才真正展开（期间药丸轻微胀大作为反馈），防误触。
@@ -136,10 +149,6 @@ pub struct Env {
     pub media: NowPlaying,
     /// 系统主音量（0..100, 是否静音）；v0.5.4 音量条与系统双向同步。
     pub volume: Option<(u32, bool)>,
-    /// 已连接的蓝牙音频设备（名称 + 可选电量）。
-    pub bt: Vec<crate::bt::Device>,
-    /// 蓝牙服务是否已经完成首次扫描。
-    pub bt_ready: bool,
     /// 岛所在屏幕（与 `win` 同一坐标系，逻辑点）；用于让通知详情留在屏幕内。
     pub screen: Option<Rect>,
     /// 毛玻璃皮肤：岛体四周采样得到的背景色（sRGB 0..1）。
@@ -214,6 +223,7 @@ pub enum Cmd {
     CalendarImport,
     /// 重启岛仔（切换渲染方式后生效）。
     RestartApp,
+    Screenshot,
 }
 
 /// 毛玻璃皮肤下原生窗口区域的组成部分（相对 `win` 左上角，逻辑点）。
@@ -589,6 +599,10 @@ pub(crate) struct MailForm {
 }
 
 impl MailState {
+    fn load() -> Self {
+        Self { accounts: mail::load_accounts(), ..Default::default() }
+    }
+
     /// 最近一封带验证码的邮件。
     pub fn code_item(&self) -> Option<&mail::Item> {self.recent.iter().find(|m|m.code.is_some())}
     pub fn status_of(&self, email: &str) -> mail::Status {
@@ -718,6 +732,12 @@ pub struct App {
     pub(crate) h: Spring,
     pub(crate) open: bool,
     hover_since: Option<f64>,
+    resident_hovered: bool,
+    resource_monitor: crate::resource_monitor::Monitor,
+    resource_hover_since: Option<f64>,
+    transfer_receiver: std::sync::Arc<std::sync::Mutex<crate::lan_transfer::Receiver>>,
+    transfer_message: String,
+    transfer_saved_count: usize,
     leave_since: Option<f64>,
     /// 前台切换导致的强制收起：光标离开前不再自动展开。
     pub hover_lock: bool,
@@ -744,7 +764,7 @@ pub struct App {
     page_dir: f32,
     page_t0: f64,
     slide: Spring,
-    dots: [Spring; 9],
+    dots: [Spring; PAGE_COUNT],
     wheel_delta: f32,
     wheel_at: f64,
     wheel_page_at: f64,
@@ -876,9 +896,6 @@ pub struct App {
     pub(crate) music_seek_quiet_until: f64,
     /// 点了上一首 / 下一首的时刻：先本地把进度归零，等播放器报回新歌位置再交还。
     pub(crate) music_restart_at: Option<f64>,
-    /// 上一次看到的蓝牙设备，用来只在连接/断开时提示一次。
-    pub(crate) bt_shown: Vec<crate::bt::Device>,
-    bt_initialized: bool,
     /// v0.5.5：邮件账号、最近邮件与设置表单。
     pub(crate) mail: MailState,
     /// 岛内详情与独立阅读窗口各保留一份排版缓存。
@@ -889,7 +906,6 @@ pub struct App {
     /// 天气页的当前数据与后台拉取状态。
     pub(crate) weather: crate::weather::State,
     pub(crate) weather_source: crate::weather_source_ui::State,
-    pub(crate) updates: crate::updates::State,
     pub(crate) resident: bar::Motion,
     pub(crate) resident_power: (Option<u8>,bool),
 }
@@ -911,20 +927,31 @@ impl App {
         let focus_seconds=settings.focus_minutes as f32*60.0;
         let initial_lyrics=settings.lyrics_enabled;
         let initial_page=settings.page_order.iter().copied().find(|page|settings.visible_pages[*page]).unwrap_or(0);
-        let weather_source=crate::weather_source_ui::State::load();
-        let mut weather=crate::weather::State::load(&settings.weather_city,settings.weather_position.as_ref());
-        if weather_source.displayed==crate::weather_source_ui::Provider::Qweather {weather.snapshot=weather_source.runtime.snapshot();}
+        let todos = if settings.visible_pages[TODO_PAGE] { model::TodoList::load() } else { Default::default() };
+        let mail = if settings.visible_pages[MAIL_PAGE] { MailState::load() } else { Default::default() };
+        let calendar = if settings.visible_pages[CALENDAR_PAGE] { CalendarState::load() } else { Default::default() };
+        let (weather, weather_source) = if settings.visible_pages[WEATHER_PAGE] {
+            Self::load_weather(&settings)
+        } else {
+            Default::default()
+        };
         Self {
             opts,
             render_compat_running: settings.render_compat,
             settings,
-            todos: model::TodoList::load(),
+            todos,
             water: model::Water::default(),
             shelf: model::Shelf::load(),
             w: Spring::new(bw, CLOSE.0, CLOSE.1),
             h: Spring::new(bh, CLOSE.0, CLOSE.1),
             open: false,
             hover_since: None,
+            resident_hovered: false,
+            resource_monitor: Default::default(),
+            resource_hover_since: None,
+            transfer_receiver: Default::default(),
+            transfer_message: String::new(),
+            transfer_saved_count: 0,
             leave_since: None,
             hover_lock: false,
             reveal: 0.0,
@@ -1014,17 +1041,30 @@ impl App {
             music_seek_ui: None,
             music_seek_quiet_until: 0.0,
             music_restart_at: None,
-            bt_shown: Vec::new(),
-            bt_initialized: false,
-            mail: MailState { accounts: mail::load_accounts(), ..Default::default() },
+            mail,
             mail_lines_cache: Vec::new(),
-            calendar: CalendarState::load(),
+            calendar,
             quota: crate::quota_ui::State::load(),
             weather,
             weather_source,
-            updates: crate::updates::State::load(model::config_dir().join("update-check.json")),
             resident: Default::default(), resident_power:(None,false),
         }
+    }
+
+    fn load_weather(settings: &model::Settings) -> (crate::weather::State, crate::weather_source_ui::State) {
+        let source = crate::weather_source_ui::State::load();
+        let mut weather = crate::weather::State::load(&settings.weather_city, settings.weather_position.as_ref());
+        if source.displayed == crate::weather_source_ui::Provider::Qweather {
+            weather.snapshot = source.runtime.snapshot();
+        }
+        (weather, source)
+    }
+
+    fn load_water_day(&mut self) {
+        self.water = model::Water::load(&self.today);
+        self.last_drink = None;
+        self.water_ml = self.water.drunk_ml as f32;
+        self.water_ring.snap(self.water.percent() / 100.0);
     }
 
     pub fn say(&mut self, msg: impl Into<String>) {
@@ -1032,14 +1072,17 @@ impl App {
         self.toast_below = false;
     }
 
-    pub fn messenger_unavailable(&mut self, message: impl Into<String>) {
+    pub fn say_below(&mut self, message: impl Into<String>) {
         self.say(message);
         self.toast_below = true;
     }
 
+    pub fn messenger_unavailable(&mut self, message: impl Into<String>) {
+        self.say_below(message);
+    }
+
     pub(crate) fn code_copied(&mut self, _code:&str) {
-        self.say("验证码已复制");
-        self.toast_below = true;
+        self.say_below("验证码已复制");
     }
 
     pub(crate) fn mail_code_hidden(&self,item:&mail::Item)->bool {
@@ -1487,32 +1530,13 @@ impl App {
         }
     }
 
-    /// v0.5.4：把系统音量与蓝牙设备状态同步进界面；只在连接/断开时提示一次。
+    /// 同步系统音量并抑制控制后的回声。
     fn sync_device(&mut self, env: &Env) {
         if self.t >= self.volume_quiet_until {
             if let Some(v) = env.volume {
                 self.volume_ui = Some(v);
             }
         }
-        if !self.settings.bluetooth_notifications {
-            self.bt_shown.clear();
-            self.bt_initialized=false;
-            self.alerts.retain(|a|a.source!=crate::extras::AlertSource::Internal || a.title!="蓝牙设备");
-            if self.notice.as_ref().is_some_and(|a|a.source==crate::extras::AlertSource::Internal && a.title=="蓝牙设备") {self.notice=None;}
-            return;
-        }
-        if !env.bt_ready { return; }
-        // 只把首次完整扫描作为基线，之后的连接变化都应提示。
-        if !self.bt_initialized {
-            self.bt_initialized = true;
-            self.bt_shown = env.bt.clone();
-            return;
-        }
-        let connected: Vec<_> = env.bt.iter().filter(|d| !self.bt_shown.iter().any(|old| old.id == d.id)).cloned().collect();
-        let disconnected: Vec<_> = self.bt_shown.iter().filter(|d| !env.bt.iter().any(|new| new.id == d.id)).cloned().collect();
-        for device in &connected { self.bluetooth_alert(device, true); }
-        for device in &disconnected { self.bluetooth_alert(device, false); }
-        self.bt_shown = env.bt.clone();
     }
 
     /// 距离上次交互的秒数（小精灵出现的依据）。
@@ -1539,10 +1563,27 @@ impl App {
     pub fn save_window_before_exit(&self){self.window_layout().close();}
 
     #[cfg(windows)]
-    pub fn start_tray(&self,state:crate::tray::State)->Option<crate::tray::Tray>{
+    pub fn start_tray(&self,state:crate::tray::State,ctx:egui::Context)->Option<crate::tray::Tray>{
         let layout=self.settings_window.clone();
-        // 原生文件选择框会占用界面线程，托盘退出时直接保存最近一次观察到的布局。
-        crate::tray::Tray::start_with_exit(state,move||layout.lock().unwrap_or_else(|e|e.into_inner()).close())
+        let transfer=self.transfer_receiver.clone();
+        // 托盘退出可能绕过主界面的析构，先结束会话并记下已接收的文件。
+        crate::tray::Tray::start_with_exit(
+            state,
+            self.settings.product_name.clone(),
+            move || {
+                let mut receiver=transfer.lock().unwrap_or_else(|e|e.into_inner());
+                receiver.stop();
+                let paths:Vec<_>=receiver.poll().into_iter().filter_map(|event|match event {
+                    crate::lan_transfer::Event::Received(path)=>Some(path),
+                    crate::lan_transfer::Event::Stopped=>None,
+                }).collect();
+                if !paths.is_empty() {
+                    let _=model::Shelf::load().add_all(paths.iter().map(PathBuf::as_path));
+                }
+                layout.lock().unwrap_or_else(|e|e.into_inner()).close();
+            },
+            move || ctx.request_repaint(),
+        )
     }
 
     pub fn open_settings(&mut self){
@@ -1596,11 +1637,42 @@ impl App {
     }
 
     pub(crate) fn set_page_visible(&mut self,page:usize,visible:bool) {
+        if !page_available(page) { return; }
         if !visible && self.settings.visible_pages.iter().filter(|enabled|**enabled).count()==1
             && self.settings.visible_pages[page] { return; }
-        self.settings.visible_pages[page]=visible;
-        // 关掉专注模块时一并停止正在进行的计时，避免页面不可见却到点弹提醒。
-        if !visible && page==FOCUS_PAGE {self.pomo.running=false;}
+        let changed = self.settings.visible_pages[page] != visible;
+        self.settings.visible_pages[page] = visible;
+        if !visible && page == FOCUS_PAGE { self.pomo.running = false; }
+        if changed {
+            match (page, visible) {
+                (TRANSFER_PAGE, false) => self.stop_transfer(),
+                (RESOURCE_PAGE, false) => {
+                    self.resource_monitor.update(self.t,false,self.settings.resources);
+                    self.resource_hover_since=None;
+                }
+                (TODO_PAGE, true) => self.todos = model::TodoList::load(),
+                (TODO_PAGE, false) => self.todos = Default::default(),
+                (WATER_PAGE, true) if !self.today.is_empty() => self.load_water_day(),
+                (MAIL_PAGE, true) => self.mail.accounts = mail::load_accounts(),
+                (MAIL_PAGE, false) => {
+                    // 同一个会议的提醒去重记录也用于日历页。
+                    let fired = std::mem::take(&mut self.mail.fired);
+                    self.mail = MailState { fired, ..Default::default() };
+                    self.mail_lines_cache = Vec::new();
+                }
+                (CALENDAR_PAGE, true) => self.calendar = CalendarState::load(),
+                (CALENDAR_PAGE, false) => self.calendar = Default::default(),
+                (WEATHER_PAGE, true) => {
+                    (self.weather, self.weather_source) = Self::load_weather(&self.settings);
+                }
+                (WEATHER_PAGE, false) => {
+                    self.weather_source.poll(false);
+                    self.weather_source = Default::default();
+                    self.weather = Default::default();
+                }
+                _ => {}
+            }
+        }
         if !self.settings.visible_pages[self.page] {
             if let Some(first)=self.settings.page_order.iter().copied().find(|page|self.settings.visible_pages[*page]) { self.go(first,1.0); }
         }
@@ -1621,17 +1693,13 @@ impl App {
     /// 展开、点击、拖拽时保持当前位置，避免面板内容和位移一起跳。
     pub fn oled_shift_idle(&self,ctx:&egui::Context) -> bool {
         crate::oled_shift::should_move(self.open, self.position_drag.is_some() || self.drag_glide.is_some(), self.is_editing())
-            && self.hover_since.is_none() && !self.drag_hot
+            && self.hover_since.is_none() && !self.resident_hovered && !self.drag_hot
             && self.w.settled(PW) && self.h.settled(self.expanded_height())
             && self.drag_lift.settled(1.0) && self.drag_stretch.settled(1.0)
             && ctx.input(|i|!i.pointer.any_down() && !i.pointer.any_pressed() && i.raw.hovered_files.is_empty())
     }
 
     /// 慢帧日志用：当前页与展开状态。
-    pub fn debug_state(&self) -> (usize, bool) {
-        (self.page, self.open)
-    }
-
     pub fn is_editing(&self) -> bool {
         self.adding || self.editing.is_some() || self.todo_choosing || self.task_dialog.is_some() || self.calendar.draft.is_some() || self.settings_editing
     }
@@ -1765,9 +1833,69 @@ impl App {
     pub(crate) fn pet_enabled(&self)->bool {self.settings.pet && !self.effective_minimal() && !self.side()}
     pub(crate) fn pet_space(&self)->f32 {if self.pet_enabled(){44.0}else{0.0}}
     fn lyric_focus_space(&self)->f32 {if self.pomo.running{crate::focus_bar::LYRIC_WIDTH+10.0}else{0.0}}
-    fn lyric_bar_width(&self)->f32 {LYRIC_BAR_W+if self.pet_enabled(){48.0}else{0.0}+self.lyric_focus_space()}
+    fn lyric_bar_width(&self)->f32 {
+        LYRIC_BAR_W+if self.pet_enabled(){48.0}else{0.0}+self.lyric_focus_space()
+    }
+
+    pub(crate) fn screenshot_on_island(&self) -> bool {
+        bar::HAS_SCREENSHOT && self.settings.show_screenshot
+    }
+
+    pub(crate) fn resource_on_island(&self) -> bool {
+        let settings=self.settings.resources;
+        RESOURCE_AVAILABLE && self.module_on(RESOURCE_PAGE) && settings.show_on_island
+            && (settings.cpu || settings.memory || settings.gpu)
+    }
+
+    pub(crate) fn resource_snapshot(&self) -> crate::resource_monitor::Snapshot {
+        self.resource_monitor.snapshot()
+    }
+
+    // 歌词取代常驻组件时，保持两个入口相对于音乐的左右顺序。
+    fn lyric_controls(&self) -> [(usize, f32, bool); 2] {
+        let order=&self.settings.resident_order;
+        let rank=|slot|order.iter().position(|&item|item==slot).unwrap_or(order.len()+slot);
+        let mut controls=[
+            (bar::SCREENSHOT, if self.screenshot_on_island(){bar::SCREENSHOT_WIDTH+12.0}else{0.0},rank(bar::SCREENSHOT)<rank(bar::MUSIC)),
+            (bar::RESOURCE, if self.resource_on_island(){bar::RESOURCE_WIDTH+12.0}else{0.0},rank(bar::RESOURCE)<rank(bar::MUSIC)),
+        ];
+        controls.sort_by_key(|(slot,..)|rank(*slot));
+        controls
+    }
+
+    fn resident_control_rect(&self, panel: Rect, p: f32, slot: usize) -> Option<Rect> {
+        use crate::side_dock::SideItem;
+        let (enabled,width,item)=match slot {
+            bar::SCREENSHOT => (self.screenshot_on_island(),bar::SCREENSHOT_WIDTH,SideItem::Screenshot),
+            bar::RESOURCE => (self.resource_on_island(),bar::RESOURCE_WIDTH,SideItem::Resource),
+            _ => return None,
+        };
+        let lyrics = self.island_lyrics_active();
+        if !enabled || self.effective_minimal() && !lyrics && self.t >= self.notification_bell_until {
+            return None;
+        }
+        if self.side() { return self.side_control_rect(panel,item); }
+        let (offset, fit) = if lyrics {
+            let controls=self.lyric_controls();
+            let full=self.w.pos.max(self.lyric_bar_width()+controls.iter().map(|(_,w,_)|w).sum::<f32>());
+            let left=controls.iter().find(|(item,..)|*item==slot)?.2;
+            let start=if left {-full/2.0+12.0} else {full/2.0-controls.iter().filter(|(_,_,left)|!*left).map(|(_,w,_)|w).sum::<f32>()};
+            let preceding=controls.iter().take_while(|(item,..)|*item!=slot).filter(|(_,_,side)|*side==left).map(|(_,w,_)|w).sum::<f32>();
+            (start+preceding+width/2.0,1.0)
+        } else {
+            let fit = lerp(((WIN_W-32.0)/self.resident.target.width).min(1.0), 1.0, p);
+            (self.resident.position(slot)*fit, fit)
+        };
+        let center = Pos2::new(panel.center().x+offset, panel.top()+BAR_H/2.0);
+        Some(Rect::from_center_size(center, Vec2::splat(width*fit)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_screenshot_rect(&self, panel: Rect, p: f32) -> Option<Rect> {
+        self.resident_control_rect(panel,p,bar::SCREENSHOT)
+    }
     fn notice_size(&self,a:&Alert)->(f32,f32) {
-        let (width,height)=if a.meeting.is_some(){(360.0,136.0)}else if a.source==crate::extras::AlertSource::Internal && a.title=="蓝牙设备"{(HUD_W,48.0)}else if a.is_hud(){(HUD_W,38.0)}else{(334.0,44.0)};
+        let (width,height)=if a.meeting.is_some(){(360.0,136.0)}else if a.is_hud(){(HUD_W,38.0)}else{(334.0,44.0)};
         (width,height)
     }
     pub fn set_pet(&mut self,enabled:bool) {
@@ -1785,7 +1913,7 @@ impl App {
             return self.side_base_size(self.effective_minimal()&&self.t>=self.notification_bell_until);
         }
         if self.island_lyrics_active() {
-            (self.lyric_bar_width(),BAR_H)
+            (self.lyric_bar_width()+self.lyric_controls().iter().map(|(_,w,_)|w).sum::<f32>(),BAR_H)
         } else if self.effective_minimal()&&self.t>=self.notification_bell_until {
             (BAR_W_MIN, BAR_H_MIN)
         } else {
@@ -1809,7 +1937,7 @@ impl App {
     }
 
     pub(crate) fn expanded_height(&self)->f32 {
-        if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
+        if self.page==TRANSFER_PAGE {252.0}else if self.page==CALENDAR_PAGE {CALENDAR_H}else if self.page==WEATHER_PAGE {WEATHER_H}else if self.page==6{176.0}else if self.page==5&&self.mail.open_uid.is_some(){236.0}else{PH}
     }
 
     // ---------------------------------------------------------------
@@ -1826,7 +1954,8 @@ impl App {
         self.t = env.t;
         self.fullscreen_hidden=env.fullscreen_hidden;
         self.quota_tick();
-        self.weather_tick();
+        self.transfer_tick();
+        if self.module_on(WEATHER_PAGE) { self.weather_tick(); }
         self.current_hour=env.hour();
         self.system_idle=env.idle_seconds;
         self.dt = dt;
@@ -1870,7 +1999,15 @@ impl App {
         let bell=self.t<self.notification_bell_until&&!self.compact_notices();
         self.resident_power=(env.battery,env.charging);
         let mut layout=Layout::new(self.settings.show_battery&&env.battery.is_some(),self.quota_bar_indices().len(),self.media.is_music()&&!bell,self.pomo.running,bell,self.pet_enabled(),self.weather_pill().is_some());
-        layout.reorder(&self.settings.resident_order);
+        let screenshot=self.screenshot_on_island();
+        let resource=self.resource_on_island();
+        if screenshot || resource {
+            if screenshot { layout.include_control(bar::SCREENSHOT); }
+            if resource { layout.include_control(bar::RESOURCE); }
+            layout.reorder(&bar::editable_order(&self.settings.resident_order, self.settings.show_battery && env.battery.is_some()));
+        } else {
+            layout.reorder(&self.settings.resident_order);
+        }
         for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
         if self.settings.clock_period!=0 { layout.widen_clock(40.0); }
         if self.settings.clock_seconds { layout.widen_clock(24.0); }
@@ -1994,9 +2131,50 @@ impl App {
                 }
             }
         } else {self.wheel_delta=0.0;}
+        self.resident_hovered = CLICK_TO_EXPAND && !self.open && inside;
+        let mut activate = false;
+        let mut resource_hover=false;
+        if CLICK_TO_EXPAND && !self.open && p_prev <= 0.04 && !self.drag_hot
+            && !self.is_editing() && self.position_drag.is_none() && !env.fullscreen_hidden
+            && !env.screen_locked && (self.notice.is_none() || self.compact_notices()) && !on_notice
+        {
+            let background = ui.interact(hit, egui::Id::new("resident-open"), egui::Sense::click());
+            let panel = self.island_rect(win, self.w.pos, self.h.pos);
+            let screenshot_clicked = self.resident_control_rect(panel, p_prev.max(0.0), bar::SCREENSHOT).is_some_and(|rect| {
+                let response = ui.interact(rect.intersect(hit), egui::Id::new("resident-screenshot"), egui::Sense::click());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "截图"));
+                response.clicked()
+            });
+            let resource_clicked=self.resident_control_rect(panel,p_prev.max(0.0),bar::RESOURCE).is_some_and(|rect| {
+                let rect=rect.intersect(hit);
+                let response=ui.interact(rect,egui::Id::new("resident-resource"),egui::Sense::click());
+                response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,"资源监控"));
+                resource_hover=self.settings.resources.hover_expand && !self.hover_lock
+                    && !ctx.input(|i|i.pointer.any_down()) && env.cursor.is_some_and(|point|rect.contains(point));
+                response.clicked()
+            });
+            let resource_ready=resource_hover && self.t-*self.resource_hover_since.get_or_insert(self.t)>=RESOURCE_HOVER_DELAY;
+            if screenshot_clicked { cmds.push(Cmd::Screenshot); }
+            else if resource_clicked || resource_ready {
+                self.go(RESOURCE_PAGE,1.0);
+                self.hover_lock=false;
+                activate=true;
+            }else if background.clicked() {
+                self.hover_lock = false;
+                activate = true;
+            }
+        }
+        if !resource_hover || activate { self.resource_hover_since=None; }
         let volume_dragging=self.music_volume_open && ctx.is_being_dragged(egui::Id::new(("card-drag",true,"m-volume-track")));
-        let want = (page_hover && !self.hover_lock && (self.compact_notices()||self.notice.is_none()||self.open)) || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || volume_dragging || (self.is_editing() && self.open);
-        self.morph(want, inside, env.t, dt);
+        let hover_wants_panel = (!CLICK_TO_EXPAND || self.open) && page_hover && !self.hover_lock
+            && (self.compact_notices() || self.notice.is_none() || self.open);
+        let want = activate || hover_wants_panel || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || volume_dragging || (self.is_editing() && self.open);
+        self.morph(want, activate, env.t, dt);
+        let show_resource_page=self.open && self.page==RESOURCE_PAGE;
+        let show_badge=resource && (!self.effective_minimal() || self.island_lyrics_active());
+        let sample_resources=self.module_on(RESOURCE_PAGE) && RESOURCE_AVAILABLE && (show_resource_page || show_badge)
+            && !env.fullscreen_hidden && !env.screen_locked;
+        self.resource_monitor.update(self.t,sample_resources,self.settings.resources);
         self.update_pet(env, cx);
 
         // ---------- 绘制 ----------
@@ -2152,7 +2330,7 @@ impl App {
                 let center=if dock==model::Dock::Left {panel.center().x.max(win.left()+90.0)} else {panel.center().x.min(win.right()-90.0)};
                 Pos2::new(center-PW/2.0,panel.top())
             } else {origin};
-            self.toast_layer(&Card::new(ui,toast_origin,win),h+8.0)
+            self.toast_layer(&Card::new(ui,toast_origin,win),h + 8.0)
         }else{None};
         if (self.adding||self.editing.is_some()) && reveal > 0.9 && self.page == 4 && self.page_e() > 0.25 {
             self.input_field(ui, origin, &mut cmds);
@@ -2245,7 +2423,11 @@ impl App {
             || self.notice.as_ref().is_some_and(|notice|notice.meeting.is_some());
         let animating=transitioning || ambient || pet_visible && self.pet.state!=PetState::Sleeping;
         // 交互形变保持 60 帧，媒体 30 帧；小表情 20 帧，睡眠 10 帧，静态界面每秒核对提醒。
-        let repaint_after=std::time::Duration::from_secs_f64(if transitioning{1.0/60.0}else if ambient{1.0/30.0}else if pet_visible{if self.pet.state==PetState::Sleeping{0.1}else{0.05}}else{1.0});
+        let mut repaint_after=std::time::Duration::from_secs_f64(if transitioning{1.0/60.0}else if ambient{1.0/30.0}else if pet_visible{if self.pet.state==PetState::Sleeping{0.1}else{0.05}}else{1.0});
+        if let Some(since)=self.resource_hover_since {
+            repaint_after=repaint_after.min(std::time::Duration::from_secs_f64((RESOURCE_HOVER_DELAY-(self.t-since)).max(0.0)));
+        }
+        if let Some(delay)=self.resource_monitor.next_update_in(self.t) { repaint_after=repaint_after.min(delay); }
         cmds.append(&mut self.pending);
         let next_hit=if side {self.side_hit_rect(win,self.progress())} else {self.hit_rect(cx,top,self.progress())};
         if page_before!=self.page && self.open {
@@ -2268,7 +2450,7 @@ impl App {
             glass: glass_region,
             hit: rel(next_hit),
             page_scroll_area:self.page_scroll_area.map(rel),
-            click_through: minimal_strip && !self.open && self.position_drag.is_none(),
+            click_through: !CLICK_TO_EXPAND && minimal_strip && !self.open && self.position_drag.is_none(),
             notice_hit:notice_shape.into_iter().chain(notice_details).chain(messenger_rect).chain(self.shelf_menu_rect).reduce(|a,b|a.union(b)).map(rel),
             file_drop_zone:self.settings.visible_pages[3].then(||rel(if side {self.island_rect(win,PW,self.expanded_height())} else {Rect::from_min_size(Pos2::new(cx-PW/2.0,top),Vec2::new(PW,96.0))})),
             expanded: self.open,
@@ -2780,8 +2962,8 @@ impl App {
         self.drag_lift.vel=self.drag_lift.vel.max(4.0);
     }
 
-    /// 悬停状态机：意图缓冲 → 弹簧展开 → 离开延迟 → 临界阻尼收起；全程可打断。
-    fn morph(&mut self, want: bool, inside: bool, t: f64, dt: f32) {
+    /// 展开与收起保留弹簧动效和鼠标离开延迟。
+    fn morph(&mut self, want: bool, activate: bool, t: f64, dt: f32) {
         let (bw, bh) = self.base_size();
         if self.position_drag.is_some() {
             // 拿起后面板快速收成常驻形态；放大效果由 `drag_scale` 叠加在外形上。
@@ -2799,7 +2981,7 @@ impl App {
             self.leave_since = None;
             let since = *self.hover_since.get_or_insert(t);
             let intent=if self.effective_minimal() {MINIMAL_HOVER_INTENT}else{HOVER_INTENT};
-            if !self.open && (self.drag_hot || t - since >= intent) {
+            if !self.open && (activate || self.drag_hot || !CLICK_TO_EXPAND && t - since >= intent) {
                 self.open = true;
                 self.w.tune(OPEN_W.0, OPEN_W.1);
                 self.h.tune(OPEN_H.0, OPEN_H.1);
@@ -2810,7 +2992,7 @@ impl App {
                     self.w.vel = self.w.vel.max(600.0);
                     self.h.vel = self.h.vel.max(260.0);
                 }
-            } else if !self.open {
+            } else if !self.open && !CLICK_TO_EXPAND {
                 self.w.tune(SWELL_K.0, SWELL_K.1);
                 self.h.tune(SWELL_K.0, SWELL_K.1);
                 // 悬停时轻微胀大：厚度方向胀得多一点（侧边停靠时厚度是宽度）。
@@ -2840,7 +3022,6 @@ impl App {
                 self.h.target = bh;
             }
         }
-        let _ = inside;
         if self.open {self.h.target=self.expanded_height();}
         let (prev_w,prev_h)=(self.w.pos,self.h.pos);
         self.w.step(dt);
@@ -2869,8 +3050,11 @@ impl App {
         if let Some(galley)=self.island_lyric_layout.clone().filter(|_|lyric_alpha>0.003) {
             let c=base.faded(lyric_alpha);
             let content_width=self.lyric_bar_width()-self.lyric_focus_space();
-            let width=self.w.pos.max(content_width);
-            let left=local_cx-width/2.0;
+            let controls=self.lyric_controls();
+            let extra: f32=controls.iter().map(|(_,w,_)|w).sum();
+            let width=(self.w.pos-extra).max(content_width);
+            let left_extra: f32=controls.iter().filter(|(_,_,left)|*left).map(|(_,w,_)|w).sum();
+            let left=local_cx-(width+extra)/2.0+left_extra;
             let center_y=BAR_H/2.0;
             if let Some((image,texture))=&self.music_artwork {
                 let [width,height]=image.size;
@@ -3001,7 +3185,23 @@ impl App {
     /// 常驻内容：顶部停靠走共享元素过渡（药丸里的电池、时钟飞到顶栏）；
     /// 左右停靠时竖排内容随展开淡出，顶栏随面板内容淡入。
     fn resident_header(&mut self, base: &Card, panel: Rect, cx: f32, p: f32, reveal: f32, env: &Env) {
-        if !self.side() {self.shared_header(base,cx,p,reveal,env);return;}
+        if !self.side() {
+            let opacity = 1.0-smoothstep(0.02,0.30,p);
+            if opacity > 0.004 {
+                if let Some(area) = self.resident_control_rect(panel, p, bar::SCREENSHOT) {
+                    let center = base.to_local(area.center());
+                    let card = base.faded(opacity).scaled(center.x, center.y, area.width()/bar::SCREENSHOT_WIDTH);
+                    crate::screenshot_button::draw(&card, center.x, center.y, theme::WHITE);
+                }
+                if let Some(area) = self.resident_control_rect(panel,p,bar::RESOURCE) {
+                    let center=base.to_local(area.center());
+                    let card=base.faded(opacity).scaled(center.x,center.y,area.width()/bar::RESOURCE_WIDTH);
+                    crate::resource_ui::badge(&card,center.x,center.y,self.settings.resources,self.resource_snapshot());
+                }
+            }
+            self.shared_header(base,cx,p,reveal,env);
+            return;
+        }
         let bar_alpha=1.0-smoothstep(0.0,0.3,p);
         let minimal=self.effective_minimal()&&self.t>=self.notification_bell_until;
         if bar_alpha>0.004 && !minimal {
@@ -3094,9 +3294,11 @@ impl App {
             4 => ("待办", "清单", theme::GREEN),
             5 => ("邮箱", "", theme::CYAN),
             6 => ("AI", "额度", theme::SOFT_GREEN),
+            RESOURCE_PAGE => ("资源","监控",theme::CYAN),
+            TRANSFER_PAGE => ("扫码","传文件",theme::CYAN),
             8 if self.weather.solar_open => ("日出", "日落", theme::YELLOW),
             8 => ("当地", "天气", theme::CYAN),
-            _ => ("岛仔", "设置", theme::WHITE),
+            _ => ("设置", "", theme::WHITE),
         };
         let wa = c.text(15.0, base, a, size::TITLE, W::Bold, theme::WHITE, H::Left);
         if !b.is_empty() {
@@ -3154,6 +3356,9 @@ impl App {
             5 => self.page_mail(c, env, cmds),
             6 => self.page_quota(c),
             8 => self.page_weather(c,env,cmds),
+            RESOURCE_PAGE => self.page_resources(c),
+            #[cfg(all(windows, feature = "lite"))]
+            TRANSFER_PAGE => self.page_transfer(c),
             CALENDAR_PAGE => self.page_calendar(c,env),
             _ => self.page_settings(c),
         }
@@ -3191,10 +3396,7 @@ impl App {
         if self.music_restart_at.is_some_and(|at|self.t>=at+1.5){self.music_restart_at=None;}
         if env.today != self.today {
             self.today = env.today.clone();
-            self.water = model::Water::load(&env.today);
-            self.last_drink=None;
-            self.water_ml = self.water.drunk_ml as f32;
-            self.water_ring.snap(self.water.percent() / 100.0);
+            if self.module_on(WATER_PAGE) { self.load_water_day(); }
         }
         if self.pomo.running && !self.module_on(FOCUS_PAGE) {self.pomo.running=false;}
         if self.pomo.running {
@@ -3226,47 +3428,20 @@ impl App {
         if self.module_on(WATER_PAGE) && self.settings.sit_remind && !self.health_pending[HealthReminder::Sit as usize] && !focusing && self.remind_window(env) && self.t >= self.sit_due() {
             self.alert(SIT_TITLE, "起来走走，休息一下", 2, true);
         }
-        let now = format!("{} {}", env.today, env.clock.get(..5).unwrap_or("00:00"));
-        let todo_on=self.module_on(TODO_PAGE);
-        let due: Vec<_> = self.todos.items.iter().enumerate().filter(|(_, item)| todo_on && item.reminder_due(&now)).map(|(i,item)| (i,item.text.clone())).collect();
-        for (i,text) in due { self.todos.items[i].mark_reminded(&now); self.todos.save(); self.alert("待办到时间了", text, 4, true); }
-        // v0.5.5 会议提醒：.ics 里的开始时间，默认提前 15 分钟（可设 5/15/30）。
-        // v0.5.6 起日历（CalDAV）事件走同一套：同一场会（UID + DTSTART）只提醒一次，
-        // 邮件和日历两条来源撞上了也只弹一次。
-        let lead = self.settings.mail_ics as i64 * 60;
-        let now_ts = chrono::Local::now().timestamp();
-        let mut picks = Vec::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // 会议提醒点开后进入日程页；日程模块关闭时不再提醒（含邮件邀请）。
-        let calendar_on=self.module_on(CALENDAR_PAGE);
-        for entry in self.calendar.local.iter().filter(|_|calendar_on) {
-            let Some(at)=entry.reminder_at() else{continue;};
-            let key=calendar::dedupe_key(&entry.event);
-            let cutoff=if entry.event.all_day{at+60}else{entry.event.start+60};
-            if now_ts>=at && now_ts<cutoff && !self.mail.fired.contains(&key) && seen.insert(key.clone()) {
-                picks.push((key,entry.event.clone(),"本机日程".into(),CALENDAR_PAGE));
+        if self.module_on(TODO_PAGE) && !self.todos.items.is_empty() {
+            let now = format!("{} {}", env.today, env.clock.get(..5).unwrap_or("00:00"));
+            let due: Vec<_> = self.todos.items.iter().enumerate()
+                .filter(|(_, item)| item.reminder_due(&now))
+                .map(|(index, item)| (index, item.text.clone()))
+                .collect();
+            for (index, text) in due {
+                self.todos.items[index].mark_reminded(&now);
+                self.todos.save();
+                self.alert("待办到时间了", text, TODO_PAGE, true);
             }
         }
-        for (m,provider) in self.calendar_work_events(None).into_iter().filter(|_|calendar_on) {
-            let left = m.start - now_ts;
-            let key = calendar::dedupe_key(m);
-            if !m.all_day && left <= lead && left > -60 && !self.mail.fired.contains(&key) && seen.insert(key.clone()) {
-                let source=provider.map(|provider|provider.label()).unwrap_or("日历");
-                picks.push((key, m.clone(), source.to_string(), CALENDAR_PAGE));
-            }
-        }
-        if calendar_on && self.mail_active() {
-            for m in self.mail.recent.iter().filter_map(|m| m.meeting.as_ref()).filter(|m|!self.mail_event_ignored(m)) {
-                let left = m.start - now_ts;
-                let key = calendar::dedupe_key(m);
-                if !m.all_day && left <= lead && left > -60 && !self.mail.fired.contains(&key) && seen.insert(key.clone()) {
-                    picks.push((key, m.clone(), "邮件邀请".to_string(), CALENDAR_PAGE));
-                }
-            }
-        }
-        for (key, meeting, source, page) in picks {
-            self.mail.fired.insert(key);
-            self.meeting_alert(meeting, source, page);
+        if self.module_on(CALENDAR_PAGE) {
+            self.tick_calendar_reminders();
         }
         self.water_ring.target = self.water.percent() / 100.0;
         self.water_ring.step(dt);
@@ -3289,6 +3464,46 @@ impl App {
             if self.t - at > 3.0 {
                 self.confirm_clear = None;
             }
+        }
+    }
+
+    fn tick_calendar_reminders(&mut self) {
+        // v0.5.5 会议提醒：.ics 里的开始时间，默认提前 15 分钟（可设 5/15/30）。
+        // v0.5.6 起日历（CalDAV）事件走同一套：同一场会（UID + DTSTART）只提醒一次，
+        // 邮件和日历两条来源撞上了也只弹一次。
+        let lead = self.settings.mail_ics as i64 * 60;
+        let now_ts = chrono::Local::now().timestamp();
+        let mut picks = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // 会议提醒点开后进入日程页；日程模块关闭时不再提醒（含邮件邀请）。
+        for entry in &self.calendar.local {
+            let Some(at)=entry.reminder_at() else{continue;};
+            let key=calendar::dedupe_key(&entry.event);
+            let cutoff=if entry.event.all_day{at+60}else{entry.event.start+60};
+            if now_ts>=at && now_ts<cutoff && !self.mail.fired.contains(&key) && seen.insert(key.clone()) {
+                picks.push((key,entry.event.clone(),"本机日程".into(),CALENDAR_PAGE));
+            }
+        }
+        for (m,provider) in self.calendar_work_events(None) {
+            let left = m.start - now_ts;
+            let key = calendar::dedupe_key(m);
+            if !m.all_day && left <= lead && left > -60 && !self.mail.fired.contains(&key) && seen.insert(key.clone()) {
+                let source=provider.map(|provider|provider.label()).unwrap_or("日历");
+                picks.push((key, m.clone(), source.to_string(), CALENDAR_PAGE));
+            }
+        }
+        if self.mail_active() {
+            for m in self.mail.recent.iter().filter_map(|m| m.meeting.as_ref()).filter(|m|!self.mail_event_ignored(m)) {
+                let left = m.start - now_ts;
+                let key = calendar::dedupe_key(m);
+                if !m.all_day && left <= lead && left > -60 && !self.mail.fired.contains(&key) && seen.insert(key.clone()) {
+                    picks.push((key, m.clone(), "邮件邀请".to_string(), CALENDAR_PAGE));
+                }
+            }
+        }
+        for (key, meeting, source, page) in picks {
+            self.mail.fired.insert(key);
+            self.meeting_alert(meeting, source, page);
         }
     }
 
@@ -3409,21 +3624,20 @@ impl App {
                 let started=std::time::Instant::now();
                 let mut wait=std::time::Duration::from_millis(500);
                 let mut last:Option<((std::time::SystemTime,u64),std::time::Instant)>=None;
-                let mut miss="未读取";
                 loop {
                     let print=lyrics::native_fingerprint(&source);
                     let unchanged=print.is_some_and(|print|last.is_some_and(|(seen,at)|seen==print && at.elapsed()<std::time::Duration::from_secs(15)));
                     let found=if unchanged {None}else{
                         if let Some(print)=print {last=Some((print,std::time::Instant::now()));}
-                        lyrics::read_native_detail(&source,&title,&artist,dur).map_err(|reason|miss=reason).ok()
+                        lyrics::read_native(&source,&title,&artist,dur)
                     };
                     // 找到歌词时等界面取走再结束（换歌或关闭歌词后通道断开会立即返回），不因通道暂满丢掉结果。
                     if found.is_some() {
-                        if tx.send(found).is_ok(){lyrics::log_native(&source,&title,&artist,"命中",started.elapsed());}
+                        let _=tx.send(found);
                         break;
                     }
                     if let Err(std::sync::mpsc::TrySendError::Disconnected(_))=tx.try_send(None){break;}
-                    if started.elapsed()>=std::time::Duration::from_secs(90){lyrics::log_native(&source,&title,&artist,&format!("放弃:{miss}"),started.elapsed());break;}
+                    if started.elapsed()>=std::time::Duration::from_secs(90){break;}
                     std::thread::sleep(wait);
                     wait=(wait*2).min(std::time::Duration::from_secs(5));
                 }
@@ -3455,6 +3669,100 @@ impl App {
     /// 外部直接提供歌词（录制演示用）。
     pub fn set_lyrics(&mut self, title: &str, artist: &str, duration: f64, l: lyrics::Lyrics) {
         self.ly = LyricsState { key: format!("{title}|{artist}|{duration:.0}"), lyrics: Some(l), ..Default::default() };
+    }
+
+    pub(crate) fn transfer_directory(&self) -> PathBuf {
+        let saved=&self.settings.transfer.save_dir;
+        if !saved.as_os_str().is_empty() { return saved.clone(); }
+        #[cfg(windows)]
+        if std::path::Path::new(r"E:\").is_dir() { return PathBuf::from(r"E:\alg-received"); }
+        std::env::var_os(if cfg!(windows) {"USERPROFILE"} else {"HOME"})
+            .map(|home|PathBuf::from(home).join("Downloads"))
+            .unwrap_or_else(model::config_dir).join("alg-received")
+    }
+
+    pub(crate) fn transfer_info(&self) -> Option<crate::lan_transfer::SessionInfo> {
+        self.transfer_receiver.lock().unwrap_or_else(|e|e.into_inner()).info().cloned()
+    }
+
+    pub(crate) fn transfer_status(&self) -> &str {
+        &self.transfer_message
+    }
+
+    pub(crate) fn start_transfer(&mut self, ctx: &egui::Context) {
+        if !TRANSFER_AVAILABLE || !self.module_on(TRANSFER_PAGE) || self.transfer_info().is_some() { return; }
+        self.transfer_tick();
+        let directory=self.transfer_directory();
+        if !directory.is_absolute() {
+            self.transfer_message="请在设置里填写完整的保存路径".into();
+            return;
+        }
+        let options=&self.settings.transfer;
+        let ctx=ctx.clone();
+        let result=self.transfer_receiver.lock().unwrap_or_else(|e|e.into_inner())
+            .start(directory,options.minutes,options.file_limit_mib,self.settings.product_name.clone(),move || ctx.request_repaint_of(egui::ViewportId::ROOT));
+        if let Err(error)=result {
+            self.transfer_message=error;
+        } else {
+            self.transfer_saved_count=0;
+            self.transfer_message="等待手机上传".into();
+        }
+    }
+
+    pub(crate) fn stop_transfer(&mut self) {
+        let mut receiver=self.transfer_receiver.lock().unwrap_or_else(|e|e.into_inner());
+        let was_active=receiver.info().is_some();
+        receiver.stop();
+        if was_active { self.transfer_message="已停止接收".into(); }
+    }
+
+    pub fn stop_transfer_before_exit(&mut self) {
+        self.stop_transfer();
+        self.transfer_tick();
+    }
+
+    fn transfer_tick(&mut self) {
+        if !self.module_on(TRANSFER_PAGE) { self.stop_transfer(); }
+        let transfer=self.transfer_receiver.clone();
+        let mut receiver=transfer.lock().unwrap_or_else(|e|e.into_inner());
+        let mut completed=Vec::new();
+        for event in receiver.poll() {
+            match event {
+                crate::lan_transfer::Event::Received(path) => completed.push(path),
+                crate::lan_transfer::Event::Stopped => {
+                    if self.transfer_message!="已停止接收" {
+                        self.transfer_message="接收已结束，可重新生成二维码".into();
+                    }
+                }
+            }
+        }
+        if !completed.is_empty() { self.receive_lan_files(completed); }
+    }
+
+    pub(crate) fn receive_lan_files(&mut self, files: Vec<PathBuf>) {
+        self.transfer_saved_count+=files.len();
+        let count=self.transfer_saved_count;
+        let status=match self.shelf.add_all(files.iter().map(PathBuf::as_path)) {
+            Ok(_) => {
+                self.shelf_born.extend(files.into_iter().map(|path|(path,self.t)));
+                format!("已接收 {count} 个文件")
+            },
+            Err(_) => format!("已接收 {count} 个文件，部分文件未能加入置物架"),
+        };
+        self.transfer_message=status.clone();
+        self.say_below(status);
+    }
+
+    pub fn add_screenshot(&mut self, path: PathBuf) {
+        let status = if !self.module_on(SHELF_PAGE) {
+            "截图已保存，置物架当前已关闭"
+        } else if self.shelf.add(&path).is_ok() {
+            self.shelf_born.insert(path, self.t);
+            "截图已存到置物架"
+        } else {
+            "截图已保存，未能添加到置物架"
+        };
+        self.say_below(status);
     }
 
     pub fn on_drop(&mut self, files: Vec<PathBuf>) {

@@ -27,13 +27,7 @@ mod player_seek;
 #[cfg(windows)]
 #[path="player_process.rs"]
 pub(crate) mod player_process;
-#[cfg(windows)]
-#[path="music_log.rs"]
-mod music_log;
 
-#[cfg(windows)]
-#[path="music_gaps.rs"]
-mod music_gaps;
 
 #[cfg(windows)]
 #[path="cover_search.rs"]
@@ -191,7 +185,7 @@ fn decode_artwork(bytes:&[u8])->Option<eframe::egui::ColorImage> {
         let mut limits=image::Limits::default();limits.max_image_width=Some(4096);limits.max_image_height=Some(4096);limits.max_alloc=Some(64*1024*1024);
         reader.limits(limits);reader.decode().ok()
     })();
-    let Some(decoded)=decoded else{crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return None;};
+    let Some(decoded)=decoded else{return None;};
     let image=decoded.thumbnail(256,256).to_rgba8();
     Some(eframe::egui::ColorImage::from_rgba_unmultiplied([image.width() as usize,image.height() as usize],image.as_raw()))
 }
@@ -220,7 +214,6 @@ fn media_result_in<T:windows::core::RuntimeType+'static>(lane:&'static crate::re
     while !operation.Status().is_ok_and(|status|status!=windows::Foundation::AsyncStatus::Started){
         if start.elapsed()>=Duration::from_millis(500){
             let _=operation.Cancel();
-            crate::resources::TIMEOUTS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
             let after=std::time::Instant::now()+Duration::from_secs(30);
             RETRY_AT.with(|at|at.set(Some(after)));
             crate::resources::PENDING.retain(lease,move||operation.Status().is_ok_and(|status|status!=windows::Foundation::AsyncStatus::Started) && operation.Close().is_ok(),after);
@@ -322,7 +315,6 @@ fn query_system(artwork:&mut ArtworkCache) -> Result<Option<NowPlaying>,()> {
         media.map(|media|(session,media))
     })
         .min_by_key(|(_,media)|media_rank(media)).ok_or(())?;
-    music_log::player(&media.source);
     // 当前播放器正在重载时，不把暂停中的另一客户端当成用户切换了播放源。
     if media_rank(&media)>0 && unreadable_previous{return Err(());}
     let key=format!("{}|{}|{}|{}",media.source,media.title,media.artist,media.album);
@@ -338,7 +330,7 @@ fn query_system(artwork:&mut ArtworkCache) -> Result<Option<NowPlaying>,()> {
 #[cfg(windows)]
 fn media_text(value:windows::core::Result<windows::core::HSTRING>)->Option<String>{
     let value=value.unwrap_or_default();
-    if value.len()>4096{crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return None;}
+    if value.len()>4096{return None;}
     Some(value.to_string())
 }
 
@@ -450,7 +442,7 @@ impl ControlWorker {
                     let superseded=batch.peek().is_some_and(|next|next.1==source && matches!((command,next.0),
                         (Transport::Seek(_),Transport::Seek(_)) | (Transport::SetVolume(_),Transport::SetVolume(_))));
                     let success=if superseded {false}
-                        else if created.elapsed()>Duration::from_secs(5){crate::resources::CONTROL_DROPPED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);false}
+                        else if created.elapsed()>Duration::from_secs(5){false}
                         else{handle(command,&source)};
                     if let Some(tx)=result{let _=tx.try_send(success);ctx.request_repaint();}
                 }
@@ -460,7 +452,7 @@ impl ControlWorker {
     }
     pub fn submit(&self,command:Transport,source:String)->Result<Option<std::sync::mpsc::Receiver<bool>>,()>{
         let (result,receiver)=if matches!(command,Transport::Seek(_)|Transport::SetVolume(_)|Transport::SetMute(_)){let (tx,rx)=std::sync::mpsc::sync_channel(1);(Some(tx),Some(rx))}else{(None,None)};
-        self.requests.try_send((command,source,std::time::Instant::now(),result)).map_err(|_|{crate::resources::CONTROL_DROPPED.fetch_add(1,std::sync::atomic::Ordering::Relaxed);})?;
+        self.requests.try_send((command,source,std::time::Instant::now(),result)).map_err(|_| ())?;
         Ok(receiver)
     }
 }
@@ -517,7 +509,6 @@ pub fn seek(seconds:f64,source:&str)->bool {
     if source.eq_ignore_ascii_case("kwmusic.exe"){return kuwo::seek(seconds);}
     if matches!(source.to_ascii_lowercase().as_str(),"kugou"|"kugou.exe") {
         let native=kugou_control::seek(seconds);
-        music_log::state("酷狗跳转",if native{"本机接口可用"}else{"本机接口不可用，改用系统跳转"});
         if native{return true;}
     }
     let _apartment=init_winrt();
@@ -810,7 +801,6 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
         #[cfg(windows)]
         let mut cover_search=cover_search::CoverSearch::default();
         #[cfg(windows)]
-        let mut gaps=music_gaps::Tracker::default();
         loop {
             if stopped.load(std::sync::atomic::Ordering::Acquire) || Arc::strong_count(&state)==1{break;}
             if !active.load(std::sync::atomic::Ordering::Relaxed){
@@ -839,7 +829,6 @@ pub fn spawn_poller(state: Shared,ctx:eframe::egui::Context)->Poller {
             if np.artwork.is_none(){np.artwork=cover_search.fill(&np,std::time::Instant::now());}
             playback_clock.update(&mut np);
             #[cfg(windows)]
-            if let Some(line)=gaps.observe(&np,std::time::Instant::now()){music_gaps::record(&line,&np.source);}
             let idle=np.title.is_empty();
             if idle {
                 artwork.clear(true);
@@ -869,8 +858,6 @@ mod tests {
             assert!(media.is_music(),"{source} 应按音乐处理");
         }
         for source in ["Tencent.QQ","QQMusic.exe.bak","chrome.exe"] {assert!(!is_qqmusic(source),"{source}");}
-        #[cfg(windows)]
-        assert_eq!(music_log::player_exe("Tencent.QQMusic"),Some("QQMusic.exe"));
     }
     #[test]
     #[cfg(windows)]

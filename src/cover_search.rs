@@ -75,7 +75,7 @@ fn search(title:String,artist:String,duration:f64)->Found {
     use std::io::Read;
     let limit=512*1024;let mut bytes=Vec::new();
     response.into_reader().take(limit+1).read_to_end(&mut bytes).ok()?;
-    if bytes.len()>limit as usize{crate::resources::REJECTED_DATA.fetch_add(1,std::sync::atomic::Ordering::Relaxed);return None;}
+    if bytes.len()>limit as usize{return None;}
     let value:serde_json::Value=serde_json::from_slice(&bytes).ok()?;
     if value.get("code").and_then(|v|v.as_i64())!=Some(200){return None;}
     let cover=pick(value.pointer("/result/songs")?.as_array()?,&title,&artist,duration)?;

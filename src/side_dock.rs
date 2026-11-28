@@ -2,9 +2,10 @@
 //!
 //! 展开后的页面内容与顶部停靠完全相同（419 × 140 的横向面板），只是锚点换到侧边；
 //! 收起态换成竖排：时间（时 / 分两行）、电池、播放状态、专注倒计时、通知铃铛。
-//! AI 额度竖排：环形额度一行一个，余额类图标在上、金额在下。
+//! AI 额度竖排：环形额度和 DeepSeek 图标各占一行，其余余额类的数值显示在图标下方。
 //! 吉祥物和岛上歌词是横向内容，侧边停靠时不显示。
 
+use crate::bar_layout as bar;
 use crate::app::{App, Env, Phase, BAR_H_MIN, BAR_W_MIN, PILL_GAP, PW};
 use crate::model::{Dock, IslandShape};
 use crate::paint::{self, Card, H};
@@ -21,14 +22,14 @@ pub const SIDE_HALF_EXTENT: f32 = 150.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SideItem {
-    Clock, Weather, Battery, Music, Focus, Bell,
+    Clock, Weather, Battery, Music, Focus, Bell, Screenshot, Resource,
     /// AI 额度：账号下标（None 为「+N」）与高度。
     Quota(usize, f32),
 }
 
 impl SideItem {
     fn height(self, clock_seconds: bool) -> f32 {
-        match self { Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Quota(_, h) => h }
+        match self { Self::Clock => if clock_seconds {46.0}else{32.0}, Self::Weather => 40.0, Self::Battery => 20.0, Self::Music => 18.0, Self::Focus => 22.0, Self::Bell => 22.0, Self::Screenshot => bar::SCREENSHOT_WIDTH, Self::Resource => bar::RESOURCE_WIDTH, Self::Quota(_, h) => h }
     }
 }
 
@@ -45,6 +46,25 @@ impl App {
         if self.media.is_music() { items.push(SideItem::Music); }
         if self.pomo.running { items.push(SideItem::Focus); }
         items.extend(self.quota_side_items().into_iter().map(|(index, h)| SideItem::Quota(index, h)));
+        if self.screenshot_on_island() { items.push(SideItem::Screenshot); }
+        if self.resource_on_island() { items.push(SideItem::Resource); }
+        if bar::HAS_SCREENSHOT || crate::app::RESOURCE_AVAILABLE {
+            let order = bar::editable_order(&self.settings.resident_order, self.settings.show_battery && self.resident_power.0.is_some());
+            items.sort_by_key(|item| {
+                let slot = match item {
+                    SideItem::Clock => bar::CLOCK,
+                    SideItem::Weather => bar::WEATHER,
+                    SideItem::Battery => bar::BATTERY,
+                    SideItem::Music => bar::MUSIC,
+                    SideItem::Focus => bar::FOCUS,
+                    SideItem::Quota(..) => bar::QUOTA,
+                    SideItem::Bell => bar::BELL,
+                    SideItem::Screenshot => bar::SCREENSHOT,
+                    SideItem::Resource => bar::RESOURCE,
+                };
+                order.iter().position(|&ordered| ordered == slot).unwrap_or(order.len())
+            });
+        }
         if self.t < self.notification_bell_until { items.push(SideItem::Bell); }
         items
     }
@@ -52,6 +72,21 @@ impl App {
     /// 收起时竖向胶囊的长度。
     pub(crate) fn side_bar_len(&self) -> f32 {
         14.0 + self.side_items().iter().map(|i| i.height(self.settings.clock_seconds)).sum::<f32>()
+    }
+
+    pub(crate) fn side_control_rect(&self, panel: Rect, control: SideItem) -> Option<Rect> {
+        let heights = self.side_items().into_iter().map(|item| (item, item.height(self.settings.clock_seconds)));
+        let total: f32 = heights.clone().map(|(_, height)| height).sum();
+        let fit = ((SIDE_H-24.0)/(total+14.0)).min(1.0);
+        let mut offset = -total/2.0;
+        for (item, height) in heights {
+            if item == control {
+                let center = panel.center()+Vec2::new(0.0,(offset+height/2.0)*fit);
+                return Some(Rect::from_center_size(center, Vec2::splat(height*fit)));
+            }
+            offset += height;
+        }
+        None
     }
 
     /// 收起态尺寸（屏幕宽 × 高）。极简模式是贴边的一小段竖线。
@@ -142,6 +177,8 @@ impl App {
                     c.text(cx, mid + 9.0, &format!("{minutes}′"), size::TINY, W::Semibold, theme::WHITE, H::Center);
                 }
                 SideItem::Quota(index, h) => self.draw_quota_side(c, cx, mid, h, index),
+                SideItem::Screenshot => crate::screenshot_button::draw(c,cx,mid,theme::WHITE),
+                SideItem::Resource => crate::resource_ui::badge(c,cx,mid,self.settings.resources,self.resource_snapshot()),
                 SideItem::Bell => {
                     paint::bell(&c.scaled(cx, mid, 1.1), cx, mid, theme::WHITE, paint::bell_swing(self.t - self.notification_bell_at));
                     c.circle(cx + 4.0, mid - 4.5, 2.0, Color32::from_rgb(255, 72, 72));
