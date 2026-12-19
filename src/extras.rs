@@ -1670,6 +1670,13 @@ impl App {
                             });
                             settings_hint(ui,"仅影响设置页，岛的外观保持不变。");
                         });
+                        #[cfg(windows)]
+                        {
+                            settings_label(ui,"桌面快捷卡片");
+                            settings_card(ui,|ui|{
+                                setting_row(ui,"毛玻璃快捷卡片","将桌面快捷方式拖入分类卡片，背景随壁纸变化",&mut self.settings.shortcut_cards);
+                            });
+                        }
                         settings_label(ui,"时间格式");
                         settings_card(ui,|ui|{
                             settings_control_row_right(ui,"时间制式",|ui|{settings_segmented(ui,&mut self.settings.clock_12h,&[(false,"24 小时"),(true,"12 小时")],72.0);});

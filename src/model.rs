@@ -211,6 +211,7 @@ pub(crate) fn normalize_product_name(value: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub product_name: String,
+    pub shortcut_cards: bool,
     pub display_id: String,
     /// 岛体皮肤、毛玻璃是否使用系统模糊、大小百分比、水平位置。
     pub skin: Skin,
@@ -302,7 +303,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { product_name: DEFAULT_PRODUCT_NAME.to_owned(), display_id: String::new(), skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,crate::app::RESOURCE_AVAILABLE,crate::app::TRANSFER_AVAILABLE], page_order: std::array::from_fn(|page|page), resources: Default::default(), transfer: Default::default(), show_clock: true, show_battery: true, show_screenshot: true, show_weather: true, clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, lyric_delay_ms:-350, hide_fullscreen: true, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code: true, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false }
+        Self { product_name: DEFAULT_PRODUCT_NAME.to_owned(), shortcut_cards: true, display_id: String::new(), skin: Skin::Classic, island_shape: IslandShape::Notch, glass_blur: true, island_size: 100, island_offset: 0, oled_shift: false, dock: Dock::Top, settings_theme: Default::default(), pet: true, minimal: false, browser_minimal: false, avoid_browsers: true, avoid_apps: Vec::new(), visible_pages: [true,true,true,true,true,true,true,true,true,crate::app::RESOURCE_AVAILABLE,crate::app::TRANSFER_AVAILABLE], page_order: std::array::from_fn(|page|page), resources: Default::default(), transfer: Default::default(), show_clock: true, show_battery: true, show_screenshot: true, show_weather: true, clock_12h: false, clock_period: 0, clock_seconds: false, resident_order: Vec::new(), system_hud: true, read_notifications:false, wechat_notifications:false, wecom_notifications:false, feishu_notifications:false, dingtalk_notifications:false, wechat_tray_open:false, qq_only:false, notification_preview:false, notifications: true, system_notify: true, sound: false, lyrics_enabled:true, island_lyrics:false, lyric_delay_ms:-350, hide_fullscreen: true, avoid_top_bar: true, top_bar_on_top: false, focus_minutes: 25, rest_minutes: 5, water_minutes: 45, serving_ml: 250, water_start: 9, water_end: 22, sit_remind: true, sit_minutes: 60, lunch_rest: true, lunch_start: 720, lunch_end: 810, mail_enabled: true, mail_sync_operations:false, mail_code: true, mail_code_hide_seconds:60, mail_interval: 120, mail_ics: 15, ignored_mail_events: Vec::new(), calendar_prompt: true, calendar_auto_sync: true, clipboard_history: true, weather_city: String::new(), weather_position: None, weather_saved: Vec::new(), render_compat: false }
     }
 }
 
@@ -342,6 +343,7 @@ impl Settings {
                         s.product_name = normalize_product_name(&name);
                     }
                 }
+                "shortcut_cards" => s.shortcut_cards = v != "0",
                 "settings_theme" => s.settings_theme=crate::settings_theme::SettingsTheme::parse(&v),
                 "display_id" => s.display_id = v,
                 "skin" => {
@@ -477,6 +479,7 @@ impl Settings {
             &config_dir().join("settings.txt"),
             &[
                 ("product_name".into(), serde_json::to_string(&self.product_name).unwrap_or_default()),
+                ("shortcut_cards".into(),(self.shortcut_cards as u8).to_string()),
                 ("display_id".into(),self.display_id.clone()),
                 ("skin".into(),self.skin.key().into()),
                 ("island_shape".into(),self.island_shape.key().into()),

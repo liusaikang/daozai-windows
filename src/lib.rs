@@ -37,6 +37,12 @@ pub mod mail_manage;
 mod mail_manage_ui;
 pub mod clipboard;
 pub mod side_dock;
+#[cfg(windows)]
+pub mod shortcut_cards;
+#[cfg(windows)]
+mod shortcut_card_window;
+#[cfg(windows)]
+mod shortcut_card_effects;
 mod task_picker;
 pub mod model;
 pub mod otp;
@@ -81,6 +87,6 @@ mod screenshot;
 
 #[cfg(test)]
 mod ui_tests;
-#[cfg(test)]
+#[cfg(any(test, windows))]
 #[path = "bin/daozai-record/raster.rs"]
 mod preview_raster;

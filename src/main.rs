@@ -80,6 +80,8 @@ struct Shell {
     cal_sig: Option<(Vec<daozai::calendar::Config>, bool)>,
     /// 置物架模块开启且记录剪贴板时才监听系统剪贴板。
     clipboard_watch: Option<daozai::clipboard::Watcher>,
+    #[cfg(windows)]
+    shortcut_cards: Option<daozai::shortcut_cards::Board>,
     quota: daozai::quota::Service,
     quota_sig: Option<(bool,Vec<daozai::quota::Account>)>,
     quota_at: PollClock,
@@ -204,6 +206,8 @@ impl Shell {
             cal: None,
             cal_sig: None,
             clipboard_watch: None,
+            #[cfg(windows)]
+            shortcut_cards: None,
             quota: daozai::quota::Service::start(), quota_sig: None, quota_at: PollClock::default(),
         }
     }
@@ -761,6 +765,13 @@ impl eframe::App for Shell {
         #[cfg(not(windows))] let autostart = false;
         self.app.settings_ui(ctx, autostart);
         self.app.mail_reader_ui(ctx);
+        #[cfg(windows)]
+        if self.app.settings.shortcut_cards {
+            let board = self.shortcut_cards.get_or_insert_with(daozai::shortcut_cards::Board::load);
+            board.show(ctx, &self.app.displays, !self.hidden);
+        } else {
+            self.shortcut_cards = None;
+        }
         // 翻页以帧起点为准，扣掉本帧已花的时间；入口处的限帧仍然生效。
         #[cfg(windows)] let repaint_after=if self.hidden {Duration::from_secs(1)}
             else if out.page_transition {out.repaint_after.saturating_sub(self.frame_at.elapsed())}

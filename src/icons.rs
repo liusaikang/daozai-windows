@@ -70,7 +70,7 @@ fn preview_image(width:usize,height:usize,pixels:Vec<u8>)->Option<ColorImage>{
 }
 
 #[cfg(windows)]
-fn file_icon(path: &Path, is_dir: bool) -> Option<ColorImage> {
+pub(crate) fn file_icon(path: &Path, is_dir: bool) -> Option<ColorImage> {
     use windows::Win32::UI::Shell::{SIIGBF_ICONONLY,SIIGBF_RESIZETOFIT,SIIGBF_BIGGERSIZEOK};
     if !path.exists() {
         return None;
@@ -218,7 +218,7 @@ fn shell_icon(path: &Path) -> Option<ColorImage> {
 }
 
 #[cfg(not(windows))]
-fn file_icon(_path: &Path, _is_dir: bool) -> Option<ColorImage> {
+pub(crate) fn file_icon(_path: &Path, _is_dir: bool) -> Option<ColorImage> {
     None
 }
 
