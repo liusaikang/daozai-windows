@@ -4,6 +4,15 @@
 
 这是我基于小唐的Token 和贡献者维护的「岛仔 Daozai」做的二次开发版。使用 **Rust** 和 **egui** 把常用信息放在桌面边缘。我沿用了这个交互，从自己的工作习惯出发，保留音乐、置物架和 AI 额度，加入了随手截图、资源监控和局域网扫码传文件。感谢原作者和贡献者。 [上游项目](https://github.com/Renly1994/xiaotang-daozai)
 
+## 毛玻璃快捷卡片
+
+桌面上可以放分类快捷卡片。把 `.lnk`、`.url` 或 `.exe` 拖进卡片，点击图标即可打开。卡片背景会跟着当前壁纸变化，标题栏可以拖动位置，边缘可以调整大小，右上角可以折叠。右键可以新增、重命名或删除卡片，也可以移除卡片里的快捷方式。按住 Ctrl 再点标题也可以重命名。
+
+在「设置 → 通用 → 桌面快捷卡片」里可以开关「毛玻璃快捷卡片」。
+
+![桌面上的 Coding 和 Chat 毛玻璃快捷卡片](docs/images/readme/09-glass-cards-desktop.jpg)
+
+![Coding 和 Chat 卡片的近景，背景随壁纸透出](docs/images/readme/09-glass-cards.png)
 
 ![收起的小岛，显示时间、截图按钮和资源指示](docs/images/readme/01-island.png)
 
@@ -58,17 +67,6 @@
 ![AI 额度、积分和余额示意，配图来自上游岛仔项目](docs/images/readme/07-ai-quota.webp)
 
 *AI 额度示意图沿用上游岛仔的配图。*
-
-
-## 毛玻璃快捷卡片
-
-桌面上可以放分类快捷卡片。把 `.lnk`、`.url` 或 `.exe` 拖进卡片，点击图标即可打开。卡片背景会跟着当前壁纸变化，标题栏可以拖动位置，边缘可以调整大小，右上角可以折叠。右键可以新增、重命名或删除卡片，也可以移除卡片里的快捷方式。按住 Ctrl 再点标题也可以重命名。
-
-在「设置 → 通用 → 桌面快捷卡片」里可以开关「毛玻璃快捷卡片」。
-
-![桌面上的 Coding 和 Chat 毛玻璃快捷卡片](docs/images/readme/09-glass-cards-desktop.jpg)
-
-![Coding 和 Chat 卡片的近景，背景随壁纸透出](docs/images/readme/09-glass-cards.png)
 
 ## 按自己的习惯配置
 
